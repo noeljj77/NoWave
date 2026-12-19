@@ -5,6 +5,19 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     pub soloist: SoloistConfig,
+    pub cache: CacheConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    pub image_dir: PathBuf,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self { image_dir: r"F:\Tools\NoWave\image-cache".into() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -11,3 +11,7 @@ path = 'F:\Tools\soloist\soloist.exe'
 device_name = "Noel Laptop"
 data_dir = 'F:\Tools\NoWave\soloist-data'
 cache_dir = 'F:\Tools\NoWave\soloist-cache'
+
+[cache]
+# Album-art cache, capped at 100 MB.
+image_dir = 'F:\Tools\NoWave\image-cache'

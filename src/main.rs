@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cache;
 mod config;
 mod soloist;
 mod ui;
 
 use soloist::{Cmd, Notifier};
 use std::cell::RefCell;
+
+const IMAGE_CACHE_CAP: u64 = 100 * 1024 * 1024;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt().with_target(false).init();
@@ -16,8 +19,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NoWave")
-            .with_inner_size([460.0, 220.0])
-            .with_min_inner_size([360.0, 180.0]),
+            .with_inner_size([720.0, 300.0])
+            .with_min_inner_size([560.0, 260.0]),
         ..Default::default()
     };
 
@@ -27,9 +30,11 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let (tx, rx) = std::sync::mpsc::channel();
             let notify = Notifier { tx, ctx: cc.egui_ctx.clone() };
-            let (cmd, handle) = soloist::spawn(cfg.soloist.clone(), notify);
+            let images = cache::ImageCache::new(cfg.cache.image_dir.clone(), IMAGE_CACHE_CAP);
+            let (cmd, handle) = soloist::spawn(cfg.soloist.clone(), images, notify);
             let _ = cmd.send(Cmd::Start);
-            let app = ui::App::new(rx, cmd.clone(), &cfg, config_warning);
+            let icons = ui::install_icon_font(&cc.egui_ctx);
+            let app = ui::App::new(rx, cmd.clone(), &cfg, config_warning, icons);
             *supervisor.borrow_mut() = Some((cmd, handle));
             Ok(Box::new(app))
         }),

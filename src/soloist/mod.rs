@@ -1,9 +1,12 @@
 //! Owns the Soloist daemon: starts/stops the process and runs the WebSocket client.
 
+pub mod model;
 pub mod process;
 mod ws;
 
+use crate::cache::ImageCache;
 use crate::config::SoloistConfig;
+use model::{Control, Options, Position, Status, Track};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +32,25 @@ pub enum Event {
     Proc(Proc),
     Socket(bool),
     Auth { logged_in: bool },
+    Player(PlayerEvent),
+}
+
+#[derive(Debug)]
+pub enum PlayerEvent {
+    Snapshot {
+        status: Status,
+        track: Option<Track>,
+        position: Position,
+        volume: f32,
+        options: Options,
+        actions: Vec<String>,
+    },
+    Track(Option<Track>),
+    Status(Status),
+    Position(Position),
+    Volume(f32),
+    Options(Options),
+    Art { url: String, image: Arc<egui::ColorImage> },
 }
 
 #[derive(Debug)]
@@ -36,6 +58,7 @@ pub enum Cmd {
     Start,
     Stop,
     Quit,
+    Control(Control),
 }
 
 /// Delivers events to the UI and wakes it; the UI only repaints when something arrives.
@@ -55,6 +78,7 @@ impl Notifier {
 /// Runs the supervisor on its own single-threaded runtime.
 pub fn spawn(
     cfg: SoloistConfig,
+    images: ImageCache,
     notify: Notifier,
 ) -> (mpsc::UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -65,7 +89,7 @@ pub fn spawn(
                 .enable_all()
                 .build()
                 .expect("tokio runtime")
-                .block_on(supervise(cfg, rx, notify))
+                .block_on(supervise(cfg, Arc::new(images), rx, notify))
         })
         .expect("spawn soloist thread");
     (tx, handle)
@@ -74,16 +98,23 @@ pub fn spawn(
 struct Running {
     child: Option<Child>, // None when attached to a Soloist NoWave didn't start
     socket: JoinHandle<()>,
+    controls: mpsc::UnboundedSender<Control>,
     last_line: Arc<Mutex<String>>,
 }
 
-async fn supervise(cfg: SoloistConfig, mut rx: mpsc::UnboundedReceiver<Cmd>, n: Notifier) {
+async fn supervise(
+    cfg: SoloistConfig,
+    images: Arc<ImageCache>,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    n: Notifier,
+) {
     let mut running: Option<Running> = None;
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
-                Some(Cmd::Start) if running.is_none() => running = start(&cfg, &n).await,
+                Some(Cmd::Start) if running.is_none() => running = start(&cfg, &images, &n).await,
                 Some(Cmd::Start) => {}
+                Some(Cmd::Control(c)) => if let Some(r) = &running { let _ = r.controls.send(c); },
                 Some(Cmd::Stop) => if let Some(r) = running.take() { stop(r, &cfg, &n).await },
                 Some(Cmd::Quit) | None => {
                     if let Some(r) = running.take() { stop(r, &cfg, &n).await }
@@ -123,14 +154,18 @@ fn classify_exit(status: std::io::Result<ExitStatus>, last_line: &str) -> Proc {
     }
 }
 
-async fn start(cfg: &SoloistConfig, n: &Notifier) -> Option<Running> {
-    let socket = || tokio::spawn(ws::run(cfg.data_dir.clone(), n.clone()));
+async fn start(cfg: &SoloistConfig, images: &Arc<ImageCache>, n: &Notifier) -> Option<Running> {
+    let socket = || {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tokio::spawn(ws::run(cfg.data_dir.clone(), images.clone(), rx, n.clone())), tx)
+    };
 
     if let Some(&pid) = process::find_running().first() {
         tracing::warn!(pid, "Soloist already running; not starting another");
         if cfg.data_dir.join("ws.port").exists() {
             n.send(Event::Proc(Proc::Running { pid, external: true }));
-            return Some(Running { child: None, socket: socket(), last_line: Default::default() });
+            let (socket, controls) = socket();
+            return Some(Running { child: None, socket, controls, last_line: Default::default() });
         }
         n.send(Event::Proc(Proc::Failed(format!(
             "Soloist is already running outside NoWave (PID {pid}) without a WebSocket NoWave can use. \
@@ -145,7 +180,8 @@ async fn start(cfg: &SoloistConfig, n: &Notifier) -> Option<Running> {
             let pid = child.id().unwrap_or_default();
             tracing::info!(pid, "Soloist started");
             n.send(Event::Proc(Proc::Running { pid, external: false }));
-            Some(Running { child: Some(child), socket: socket(), last_line })
+            let (socket, controls) = socket();
+            Some(Running { child: Some(child), socket, controls, last_line })
         }
         Err(msg) => {
             tracing::error!("{msg}");

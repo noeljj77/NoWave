@@ -1,34 +1,51 @@
 //! Client for Soloist's local WebSocket API. Reconnects until the task is aborted.
 
-use super::{Event, Notifier};
-use futures_util::StreamExt;
-use serde::Deserialize;
+use super::model::{Control, Incoming, Track};
+use super::{Event, Notifier, PlayerEvent};
+use crate::cache::ImageCache;
+use futures_util::{SinkExt, StreamExt};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-#[derive(Debug, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Incoming {
-    AuthState { logged_in: bool },
-    Error { message: String },
-    #[serde(other)]
-    Other,
-}
-
-pub async fn run(data_dir: std::path::PathBuf, notify: Notifier) {
+pub async fn run(
+    data_dir: std::path::PathBuf,
+    images: Arc<ImageCache>,
+    mut controls: UnboundedReceiver<Control>,
+    notify: Notifier,
+) {
     let min = Duration::from_millis(250);
     let mut delay = min;
+    let mut art = ArtLoader { images, notify: notify.clone(), last: None };
     loop {
         if let Some(url) = endpoint(&data_dir) {
             match connect_async(url.as_str()).await {
                 Ok((mut socket, _)) => {
                     tracing::info!(%url, "connected to Soloist");
                     delay = min;
+                    art.last = None; // the UI dropped its art when the socket closed
                     notify.send(Event::Socket(true));
-                    while let Some(Ok(msg)) = socket.next().await {
-                        if let Message::Text(text) = msg {
-                            handle(text.as_str(), &notify);
+                    loop {
+                        tokio::select! {
+                            msg = socket.next() => match msg {
+                                Some(Ok(Message::Text(text))) => {
+                                    if handle(text.as_str(), &notify, &mut art) {
+                                        let _ = send(&mut socket, Control::GetState).await;
+                                    }
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(e)) => { tracing::info!(%e, "Soloist socket error"); break }
+                                None => break,
+                            },
+                            ctl = controls.recv() => match ctl {
+                                Some(c) => if let Err(e) = send(&mut socket, c).await {
+                                    tracing::info!(%e, "Soloist socket send failed");
+                                    break;
+                                },
+                                None => return,
+                            },
                         }
                     }
                     tracing::info!("Soloist socket closed");
@@ -37,20 +54,87 @@ pub async fn run(data_dir: std::path::PathBuf, notify: Notifier) {
                 Err(e) => tracing::debug!(%e, "Soloist socket connect failed"),
             }
         }
+        // Drop controls queued while disconnected; replaying stale clicks later would surprise.
+        while controls.try_recv().is_ok() {}
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(5));
     }
 }
 
-fn handle(text: &str, notify: &Notifier) {
+async fn send<S>(socket: &mut S, control: Control) -> Result<(), String>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    for msg in control.messages() {
+        socket.send(Message::Text(msg.to_string().into())).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Forwards one message to the UI. Returns true when a fresh full state should be requested.
+fn handle(text: &str, n: &Notifier, art: &mut ArtLoader) -> bool {
+    let player = |e| n.send(Event::Player(e));
     match serde_json::from_str::<Incoming>(text) {
         Ok(Incoming::AuthState { logged_in }) => {
             tracing::info!(logged_in, "auth_state");
-            notify.send(Event::Auth { logged_in });
+            n.send(Event::Auth { logged_in });
+            return logged_in;
         }
+        Ok(Incoming::PlaybackState(s)) => {
+            let track = s.item.as_ref().and_then(Track::from_entity);
+            art.want(track.as_ref());
+            player(PlayerEvent::Snapshot {
+                status: s.status,
+                track,
+                position: s.position,
+                volume: s.volume,
+                options: s.options,
+                actions: s.available_actions.keys().cloned().collect(),
+            });
+        }
+        Ok(Incoming::TrackChanged { item }) => {
+            let track = item.as_ref().and_then(Track::from_entity);
+            art.want(track.as_ref());
+            player(PlayerEvent::Track(track));
+        }
+        Ok(Incoming::PlaybackChanged { status }) => player(PlayerEvent::Status(status)),
+        Ok(Incoming::PositionSync { position }) => player(PlayerEvent::Position(position)),
+        Ok(Incoming::VolumeChanged { volume }) => player(PlayerEvent::Volume(volume)),
+        Ok(Incoming::OptionsChanged { options }) => player(PlayerEvent::Options(options)),
         Ok(Incoming::Error { message }) => tracing::warn!(%message, "Soloist error"),
         Ok(Incoming::Other) => {}
         Err(e) => tracing::debug!(%e, "unparsed Soloist message"),
+    }
+    false
+}
+
+struct ArtLoader {
+    images: Arc<ImageCache>,
+    notify: Notifier,
+    last: Option<String>,
+}
+
+impl ArtLoader {
+    /// Loads and decodes the cover off the UI thread, once per distinct URL.
+    fn want(&mut self, track: Option<&Track>) {
+        let Some(url) = track.and_then(|t| t.art_url.clone()) else { return };
+        if self.last.as_ref() == Some(&url) {
+            return;
+        }
+        self.last = Some(url.clone());
+        let (images, n) = (self.images.clone(), self.notify.clone());
+        tokio::spawn(async move {
+            let decoded = images.get(&url).await.and_then(|bytes| {
+                let rgba = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+            });
+            match decoded {
+                Ok(image) => n.send(Event::Player(PlayerEvent::Art { url, image: Arc::new(image) })),
+                Err(e) => tracing::warn!(%e, "album art failed"),
+            }
+        });
     }
 }
 
@@ -77,7 +161,7 @@ mod tests {
             serde_json::from_str::<Incoming>(msg).unwrap(),
             Incoming::AuthState { logged_in: false }
         );
-        let other = r#"{"type":"volume_changed","volume":42}"#;
+        let other = r#"{"type":"context_changed","context":{"uri":""}}"#;
         assert_eq!(serde_json::from_str::<Incoming>(other).unwrap(), Incoming::Other);
     }
 
