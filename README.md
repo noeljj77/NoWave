@@ -12,7 +12,7 @@ for playback.
 | Milestone | Feature | State |
 |---|---|---|
 | 1 | Start/stop Soloist, status indicator | done |
-| 2 | Now-playing bar and controls | planned |
+| 2 | Now-playing bar and controls | done |
 | 3 | Queue view | planned |
 | 4 | Web API login and search | planned |
 | 5 | Playlists and Liked Songs | planned |
@@ -64,4 +64,6 @@ the session from then on.
 - If a Soloist process is already running, NoWave doesn't start a second one. If that process
   uses NoWave's data folder with the WebSocket enabled, NoWave connects to it. Otherwise it asks
   you to close it.
+- Album art is cached in `F:\Tools\NoWave\image-cache` (configurable) and capped at 100 MB;
+  the least recently shown covers are removed first.
 - Closing NoWave stops Soloist cleanly. If NoWave crashes, Windows ends Soloist along with it.
