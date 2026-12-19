@@ -9,6 +9,10 @@ use tokio::sync::mpsc::UnboundedSender;
 const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const ART_SIZE: f32 = 96.0;
+/// Official white full logo (Spotify design guidelines: monochrome white on dark backgrounds,
+/// at least 70 px wide, clear space of half the icon height, never on top of artwork).
+const LOGO_PNG: &[u8] = include_bytes!("../assets/spotify-full-logo-white.png");
+const LOGO_HEIGHT: f32 = 24.0;
 const ICON_FONTS: [&str; 2] = [r"C:\Windows\Fonts\segmdl2.ttf", r"C:\Windows\Fonts\SegoeIcons.ttf"];
 
 /// Media icons: a Segoe MDL2 Assets glyph and a text fallback.
@@ -66,6 +70,7 @@ pub struct App {
     logged_in: Option<bool>,
     player: Player,
     icons: bool,
+    logo: Option<TextureHandle>,
 }
 
 /// Playback state mirrored from Soloist's events.
@@ -110,6 +115,7 @@ impl App {
             logged_in: None,
             player: Player::default(),
             icons,
+            logo: None,
         }
     }
 
@@ -120,6 +126,16 @@ impl App {
         } else {
             RichText::new(word)
         }
+    }
+
+    fn logo(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
+        if self.logo.is_none() {
+            let rgba = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            self.logo = Some(ctx.load_texture("spotify-logo", img, TextureOptions::LINEAR));
+        }
+        self.logo.clone()
     }
 
     fn control(&self, c: Control) {
@@ -169,8 +185,8 @@ impl App {
     fn status(&self) -> (Color32, String) {
         match &self.proc {
             Proc::NotRunning => (GREY, "Not running".into()),
-            Proc::Starting => (AMBER, "Starting Soloist…".into()),
-            Proc::Stopping => (AMBER, "Stopping Soloist…".into()),
+            Proc::Starting => (AMBER, "Starting Soloistâ€¦".into()),
+            Proc::Stopping => (AMBER, "Stopping Soloistâ€¦".into()),
             Proc::BuildExpired => (
                 RED,
                 "Build expired: this Soloist build is older than 90 days. \
@@ -195,9 +211,9 @@ impl App {
                     ),
                     _ if *external => (
                         RED,
-                        format!("Soloist is already running outside NoWave (PID {pid}); connecting to it…"),
+                        format!("Soloist is already running outside NoWave (PID {pid}); connecting to itâ€¦"),
                     ),
-                    _ => (AMBER, "Connecting to Soloist…".into()),
+                    _ => (AMBER, "Connecting to Soloistâ€¦".into()),
                 }
             }
         }
@@ -256,8 +272,15 @@ impl App {
                     ui.painter().rect_filled(rect, 4, ui.visuals().faint_bg_color);
                 }
             }
+            let logo = self.logo(ui.ctx());
+            let logo_size = logo.as_ref().map_or(egui::Vec2::ZERO, |t| {
+                let s = t.resolution_vec2();
+                egui::vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT)
+            });
+            let clear = LOGO_HEIGHT / 2.0;
+            let info_width = (ui.available_width() - logo_size.x - 2.0 * clear).max(120.0);
             ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width());
+                ui.set_max_width(info_width);
                 ui.horizontal(|ui| {
                     if track.explicit {
                         ui.label(RichText::new(" E ").small().strong().background_color(GREY).color(Color32::BLACK))
@@ -271,6 +294,13 @@ impl App {
                     ui.hyperlink_to(RichText::new("OPEN SPOTIFY").small(), url);
                 }
             });
+            if let Some(logo) = logo {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.add_space(clear);
+                    ui.add(egui::Image::from_texture(&logo).fit_to_exact_size(logo_size))
+                        .on_hover_text("Content provided by Spotify");
+                });
+            }
         });
 
         ui.add_space(8.0);

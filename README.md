@@ -5,7 +5,8 @@ it uses the official [Spotify Soloist](https://developer.spotify.com/documentati
 for playback.
 
 > NoWave is a personal, non-commercial project. It is not affiliated with, endorsed by, or
-> sponsored by Spotify. Spotify is a trademark of Spotify AB.
+> sponsored by Spotify. Spotify is a trademark of Spotify AB. The Spotify logo appears in the
+> app only to attribute Spotify content, as Spotify's Design Guidelines require.
 
 ## Status
 
@@ -33,7 +34,7 @@ for playback.
    and extract it, for example to `F:\Tools\soloist\`. Builds expire after 90 days. When that
    happens NoWave shows "Build expired", and you download a new build and replace `soloist.exe`.
 3. **API key**: store your Soloist API key in a Windows *user* environment variable named
-   `SOLOIST_API_KEY` (System Properties → Environment Variables), then sign out and back in, or
+   `SOLOIST_API_KEY` (System Properties â†’ Environment Variables), then sign out and back in, or
    restart Explorer, so new programs see it. NoWave passes it to Soloist and never logs it.
 4. **Web API app**: in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard),
    create an app and add the redirect URI `http://127.0.0.1:8888/callback`. Use `127.0.0.1`, not
