@@ -1,0 +1,35 @@
+# Build output
+/target/
+
+# Local configuration and secrets
+config.toml
+*.token
+tokens.json
+*.secret
+.env
+.env.*
+
+# Runtime data
+soloist-data/
+soloist-cache/
+image-cache/
+*.log
+
+# Assistant / tooling files (kept local only)
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+AGENTS.md
+PLAN.md
+plan.md
+*.plan.md
+NOTES.local.md
+.ai/
+.cursor/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
