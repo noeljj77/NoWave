@@ -15,7 +15,7 @@ for playback.
 | 1 | Start/stop Soloist, status indicator | done |
 | 2 | Now-playing bar and controls | done |
 | 3 | Queue view | done |
-| 4 | Web API login and search | planned |
+| 4 | Web API login and search | done |
 | 5 | Playlists and Liked Songs | planned |
 | 6 | Media keys and tray icon | planned |
 
@@ -60,6 +60,18 @@ The first time, Soloist uses a new, empty data folder, so it isn't signed in. No
 tap the devices icon and choose the device. The status changes to **Ready**, and Soloist remembers
 the session from then on.
 
+## Logging in and searching
+
+Open the **Search** tab and choose **Log in to Spotify**. Your browser opens Spotify's login page.
+After you approve, it returns to `http://127.0.0.1:8888/callback`, which NoWave answers. NoWave
+asks for read access to your playlists and saved tracks (`playlist-read-private`,
+`playlist-read-collaborative`, `user-library-read`). It keeps the refresh token in Windows
+Credential Manager under **NoWave** and stores no password. **Log out** removes it. If the login
+expires or is revoked, NoWave asks you to log in again.
+
+Search covers tracks, albums, artists and playlists, with up to 10 of each (Spotify's limit for
+Personal-tier apps). The play button starts the result on your Soloist device.
+
 ## Notes
 
 - If a Soloist process is already running, NoWave doesn't start a second one. If that process
@@ -67,4 +79,6 @@ the session from then on.
   you to close it.
 - Album art is cached in `F:\Tools\NoWave\image-cache` (configurable) and capped at 100 MB;
   the least recently shown covers are removed first.
+- Titles in other scripts (Malayalam, Hindi, Korean, Japanese and more) use the matching Windows
+  font, which loads only when a title first needs it.
 - Closing NoWave stops Soloist cleanly. If NoWave crashes, Windows ends Soloist along with it.
