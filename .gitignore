@@ -33,3 +33,4 @@ NOTES.local.md
 .idea/
 Thumbs.db
 Desktop.ini
+/dist/
