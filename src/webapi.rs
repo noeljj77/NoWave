@@ -13,12 +13,19 @@ const SEARCH_LIMIT: u32 = 10;
 /// Longest Retry-After NoWave waits out on its own before reporting the limit.
 const MAX_AUTO_WAIT: Duration = Duration::from_secs(10);
 const MAX_RETRIES: u32 = 3;
+/// Library endpoints return at most 50 items per page.
+const PAGE_SIZE: u32 = 50;
+/// Upper bound on playlists fetched (20 pages).
+const MAX_PLAYLISTS: usize = 1000;
 
 #[derive(Debug)]
 pub enum WebCmd {
     Login,
     Logout,
     Search(String),
+    LoadPlaylists,
+    /// Liked Songs page starting at this offset.
+    LoadLiked(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,13 +34,17 @@ pub enum Account {
     NotConfigured,
     LoggedOut,
     LoggingIn,
-    LoggedIn(String),
+    LoggedIn { name: String, id: String },
 }
 
 #[derive(Debug)]
 pub enum WebEvent {
     Account(Account),
     Results { query: String, results: SearchResults },
+    Playlists(Vec<Item>),
+    /// One page of Liked Songs; `offset` 0 replaces the list, later pages append.
+    /// `next` is the offset of the following page (unavailable tracks are skipped but still count).
+    Liked { offset: u32, next: u32, items: Vec<Item>, total: u32 },
     Error(String),
 }
 
@@ -138,6 +149,14 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
                 Ok(results) => send(WebEvent::Results { query, results }),
                 Err(e) => api.report(e, &n),
             },
+            WebCmd::LoadPlaylists => match api.playlists().await {
+                Ok(items) => send(WebEvent::Playlists(items)),
+                Err(e) => api.report(e, &n),
+            },
+            WebCmd::LoadLiked(offset) => match api.liked(offset).await {
+                Ok((items, next, total)) => send(WebEvent::Liked { offset, next, items, total }),
+                Err(e) => api.report(e, &n),
+            },
         }
     }
 }
@@ -148,11 +167,12 @@ impl WebApi {
         #[derive(Deserialize)]
         struct Me {
             display_name: Option<String>,
+            id: String,
         }
         match self.get::<Me>(&format!("{API}/me")).await {
             Ok(me) => {
                 let name = me.display_name.unwrap_or_else(|| "Spotify user".into());
-                n.send(Event::Web(WebEvent::Account(Account::LoggedIn(name))));
+                n.send(Event::Web(WebEvent::Account(Account::LoggedIn { name, id: me.id })));
             }
             Err(e) => self.report(e, n),
         }
@@ -180,6 +200,27 @@ impl WebApi {
         .map_err(|e| ApiError::Other(e.to_string()))?;
         let raw: RawSearch = self.get(url.as_str()).await?;
         Ok(raw.into())
+    }
+
+    /// All of the user's playlists, following pages up to MAX_PLAYLISTS.
+    async fn playlists(&mut self) -> Result<Vec<Item>, ApiError> {
+        let mut url = Some(format!("{API}/me/playlists?limit={PAGE_SIZE}"));
+        let mut out = Vec::new();
+        while let Some(u) = url.take() {
+            let page: Page<Option<RawPlaylist>> = self.get(&u).await?;
+            out.extend(page.items.into_iter().flatten().map(RawPlaylist::into_item));
+            if out.len() < MAX_PLAYLISTS {
+                url = page.next.filter(|n| n.starts_with(API));
+            }
+        }
+        Ok(out)
+    }
+
+    /// One page of Liked Songs and the total count.
+    async fn liked(&mut self, offset: u32) -> Result<(Vec<Item>, u32, u32), ApiError> {
+        let page: Page<Saved> = self.get(&format!("{API}/me/tracks?limit={PAGE_SIZE}&offset={offset}")).await?;
+        let next = offset + page.items.len() as u32;
+        Ok((page.items.into_iter().filter_map(|s| s.track).map(RawTrack::into_item).collect(), next, page.total))
     }
 
     /// GET with a fresh token. 401 refreshes once; short 429s are waited out (Retry-After).
@@ -275,12 +316,27 @@ struct RawSearch {
 #[serde(default)]
 struct Page<T> {
     items: Vec<T>,
+    next: Option<String>,
+    total: u32,
 }
 
 impl<T> Default for Page<T> {
     fn default() -> Self {
-        Self { items: Vec::new() }
+        Self { items: Vec::new(), next: None, total: 0 }
     }
+}
+
+/// A Liked Songs entry; `track` can be null when no longer available.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    track: Option<RawTrack>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Count {
+    total: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -315,6 +371,31 @@ struct RawPlaylist {
     uri: String,
     name: String,
     owner: Owner,
+    items: Count,
+    /// Deprecated in favour of `items`; read as a fallback.
+    tracks: Count,
+}
+
+impl RawPlaylist {
+    fn into_item(self) -> Item {
+        let mut detail: Vec<String> = self.owner.display_name.map(|o| format!("By {o}")).into_iter().collect();
+        if let Some(n) = self.items.total.or(self.tracks.total) {
+            detail.push(format!("{n} tracks"));
+        }
+        Item { uri: self.uri, name: self.name, detail: detail.join(" · "), explicit: false, duration_ms: None }
+    }
+}
+
+impl RawTrack {
+    fn into_item(self) -> Item {
+        Item {
+            detail: format!("{} · {}", names(&self.artists), self.album.name),
+            uri: self.uri,
+            name: self.name,
+            explicit: self.explicit,
+            duration_ms: Some(self.duration_ms),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -331,20 +412,11 @@ impl From<RawSearch> for SearchResults {
     fn from(r: RawSearch) -> Self {
         let item = |uri: String, name: String, detail: String| Item { uri, name, detail, explicit: false, duration_ms: None };
         SearchResults {
-            tracks: r.tracks.items.into_iter().map(|t| Item {
-                detail: format!("{} · {}", names(&t.artists), t.album.name),
-                uri: t.uri,
-                name: t.name,
-                explicit: t.explicit,
-                duration_ms: Some(t.duration_ms),
-            }).collect(),
+            tracks: r.tracks.items.into_iter().map(RawTrack::into_item).collect(),
             albums: r.albums.items.into_iter().map(|a| item(a.uri, a.name, names(&a.artists))).collect(),
             artists: r.artists.items.into_iter().map(|a| item(a.uri, a.name, "Artist".into())).collect(),
             // Playlist entries can be null when no longer available.
-            playlists: r.playlists.items.into_iter().flatten().map(|p| {
-                let by = p.owner.display_name.map(|o| format!("By {o}")).unwrap_or_default();
-                item(p.uri, p.name, by)
-            }).collect(),
+            playlists: r.playlists.items.into_iter().flatten().map(RawPlaylist::into_item).collect(),
         }
     }
 }
@@ -368,6 +440,26 @@ mod tests {
         assert_eq!(r.artists[0].uri, "spotify:artist:3");
         assert_eq!(r.playlists.len(), 1);
         assert_eq!(r.playlists[0].detail, "By me");
+    }
+
+    #[test]
+    fn library_pages_map_to_items() {
+        let playlists = r#"{"items":[{"uri":"spotify:playlist:1","name":"Mix","owner":{"display_name":"noel"},
+            "items":{"total":12}},null,{"uri":"spotify:playlist:2","name":"Old","tracks":{"total":3}}],
+            "next":"https://api.spotify.com/v1/me/playlists?offset=50","total":60}"#;
+        let page: Page<Option<RawPlaylist>> = serde_json::from_str(playlists).unwrap();
+        assert!(page.next.is_some());
+        let items: Vec<_> = page.items.into_iter().flatten().map(RawPlaylist::into_item).collect();
+        assert_eq!(items[0].detail, "By noel · 12 tracks");
+        assert_eq!(items[1].detail, "3 tracks");
+
+        let liked = r#"{"items":[{"added_at":"2026-01-01T00:00:00Z","track":{"uri":"spotify:track:9","name":"S",
+            "artists":[{"name":"A"}],"album":{"name":"Al"},"duration_ms":5000}},{"track":null}],"total":321,"next":null}"#;
+        let page: Page<Saved> = serde_json::from_str(liked).unwrap();
+        assert_eq!(page.total, 321);
+        let items: Vec<_> = page.items.into_iter().filter_map(|s| s.track).map(RawTrack::into_item).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].detail, "A · Al");
     }
 
     #[test]

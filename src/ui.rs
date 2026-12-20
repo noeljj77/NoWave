@@ -109,6 +109,8 @@ const RED: Color32 = Color32::from_rgb(235, 90, 90);
 enum Tab {
     Queue,
     Search,
+    Playlists,
+    Liked,
 }
 
 pub struct App {
@@ -122,6 +124,15 @@ pub struct App {
     searching: bool,
     web_error: Option<String>,
     soloist_error: Option<String>,
+    /// None until loaded; cleared on logout.
+    playlists: Option<Vec<Item>>,
+    loading_playlists: bool,
+    liked: Vec<Item>,
+    /// Offset of the next Liked Songs page.
+    liked_next: u32,
+    /// None until the first page has loaded.
+    liked_total: Option<u32>,
+    loading_liked: bool,
     device_name: String,
     config_warning: Option<String>,
     proc: Proc,
@@ -177,6 +188,12 @@ impl App {
             searching: false,
             web_error: None,
             soloist_error: None,
+            playlists: None,
+            loading_playlists: false,
+            liked: Vec::new(),
+            liked_next: 0,
+            liked_total: None,
+            loading_liked: false,
             device_name: cfg.soloist.device_name.clone(),
             config_warning,
             proc: Proc::NotRunning,
@@ -240,7 +257,34 @@ impl App {
                 self.apply_player(e, ctx)
             }
             Event::SoloistError(m) => self.soloist_error = Some(m),
-            Event::Web(WebEvent::Account(a)) => self.account = a,
+            Event::Web(WebEvent::Account(a)) => {
+                if !matches!(a, Account::LoggedIn { .. }) {
+                    self.results = None;
+                    self.playlists = None;
+                    self.liked.clear();
+                    self.liked_total = None;
+                }
+                self.account = a;
+            }
+            Event::Web(WebEvent::Playlists(items)) => {
+                for i in &items {
+                    self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
+                }
+                self.loading_playlists = false;
+                self.playlists = Some(items);
+            }
+            Event::Web(WebEvent::Liked { offset, next, items, total }) => {
+                for i in &items {
+                    self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
+                }
+                self.loading_liked = false;
+                if offset == 0 {
+                    self.liked.clear();
+                }
+                self.liked.extend(items);
+                self.liked_next = next;
+                self.liked_total = Some(total);
+            }
             Event::Web(WebEvent::Results { query, results }) => {
                 for i in [&results.tracks, &results.albums, &results.artists, &results.playlists].into_iter().flatten() {
                     self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
@@ -251,6 +295,8 @@ impl App {
             }
             Event::Web(WebEvent::Error(m)) => {
                 self.searching = false;
+                self.loading_playlists = false;
+                self.loading_liked = false;
                 self.web_error = Some(m);
             }
         }
@@ -514,7 +560,8 @@ impl App {
         self.socket && self.logged_in == Some(true)
     }
 
-    fn search(&mut self, ui: &mut egui::Ui) {
+    /// The login row shared by the Web API tabs. Returns true when logged in.
+    fn account_row(&mut self, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| match &self.account {
             Account::NotConfigured => {
                 ui.colored_label(AMBER, "Add your Client ID to config.toml ([spotify] client_id) and restart NoWave to search.");
@@ -530,10 +577,9 @@ impl App {
                 ui.spinner();
                 ui.label("Finish logging in in your browser…");
             }
-            Account::LoggedIn(name) => {
+            Account::LoggedIn { name, .. } => {
                 ui.label(format!("Logged in as {name}"));
                 if ui.small_button("Log out").clicked() {
-                    self.results = None;
                     let _ = self.web.send(WebCmd::Logout);
                 }
             }
@@ -541,7 +587,105 @@ impl App {
         if let Some(e) = &self.web_error {
             ui.colored_label(RED, e);
         }
-        if !matches!(self.account, Account::LoggedIn(_)) {
+        matches!(self.account, Account::LoggedIn { .. })
+    }
+
+    fn playlists_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.account_row(ui) {
+            return;
+        }
+        if self.playlists.is_none() && !self.loading_playlists && self.web_error.is_none() {
+            self.loading_playlists = true;
+            let _ = self.web.send(WebCmd::LoadPlaylists);
+        }
+        ui.horizontal(|ui| {
+            match &self.playlists {
+                Some(p) => ui.label(RichText::new(format!("{} playlists", p.len())).weak()),
+                None if self.loading_playlists => ui.label(RichText::new("Loading your playlists…").weak()),
+                None => ui.label(RichText::new("Playlists not loaded.").weak()),
+            };
+            if self.loading_playlists {
+                ui.spinner();
+            } else if ui.small_button("Refresh").clicked() {
+                self.web_error = None;
+                self.loading_playlists = true;
+                let _ = self.web.send(WebCmd::LoadPlaylists);
+            }
+        });
+        let Some(items) = &self.playlists else { return };
+        let can_play = self.ready();
+        let mut play = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for item in items {
+                if self.result_row(ui, item, can_play) {
+                    play = Some(item.uri.clone());
+                }
+            }
+        });
+        if let Some(uri) = play {
+            self.play(uri);
+        }
+    }
+
+    fn liked_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.account_row(ui) {
+            return;
+        }
+        if self.liked_total.is_none() && !self.loading_liked && self.web_error.is_none() {
+            self.loading_liked = true;
+            let _ = self.web.send(WebCmd::LoadLiked(0));
+        }
+        let can_play = self.ready();
+        let user_id = match &self.account {
+            Account::LoggedIn { id, .. } => id.clone(),
+            _ => String::new(),
+        };
+        let mut play = None;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(can_play && !user_id.is_empty(), egui::Button::new("Play Liked Songs")).clicked() {
+                play = Some(format!("spotify:user:{user_id}:collection"));
+            }
+            match self.liked_total {
+                Some(total) => ui.label(RichText::new(format!("{total} songs")).weak()),
+                None if self.loading_liked => ui.label(RichText::new("Loading Liked Songs…").weak()),
+                None => ui.label(RichText::new("Liked Songs not loaded.").weak()),
+            };
+            if self.loading_liked {
+                ui.spinner();
+            } else if ui.small_button("Refresh").clicked() {
+                self.web_error = None;
+                self.loading_liked = true;
+                let _ = self.web.send(WebCmd::LoadLiked(0));
+            }
+        });
+        let mut more = false;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for item in &self.liked {
+                if self.result_row(ui, item, can_play) {
+                    play = Some(item.uri.clone());
+                }
+            }
+            if self.liked_total.is_some_and(|t| self.liked_next < t) {
+                ui.add_space(4.0);
+                more = ui.add_enabled(!self.loading_liked, egui::Button::new("Load more")).clicked();
+            }
+        });
+        if more {
+            self.loading_liked = true;
+            let _ = self.web.send(WebCmd::LoadLiked(self.liked_next));
+        }
+        if let Some(uri) = play {
+            self.play(uri);
+        }
+    }
+
+    fn play(&mut self, uri: String) {
+        self.soloist_error = None;
+        self.control(Control::PlayUri(uri));
+    }
+
+    fn search(&mut self, ui: &mut egui::Ui) {
+        if !self.account_row(ui) {
             return;
         }
 
@@ -592,8 +736,7 @@ impl App {
             }
         });
         if let Some(uri) = play {
-            self.soloist_error = None;
-            self.control(Control::PlayUri(uri));
+            self.play(uri);
         }
     }
 
@@ -709,6 +852,8 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Queue, "Queue");
                 ui.selectable_value(&mut self.tab, Tab::Search, "Search");
+                ui.selectable_value(&mut self.tab, Tab::Playlists, "Playlists");
+                ui.selectable_value(&mut self.tab, Tab::Liked, "Liked Songs");
             });
             ui.separator();
             match self.tab {
@@ -717,6 +862,8 @@ impl eframe::App for App {
                     ui.label(RichText::new("The queue appears once Soloist is ready.").weak());
                 }
                 Tab::Search => self.search(ui),
+                Tab::Playlists => self.playlists_tab(ui),
+                Tab::Liked => self.liked_tab(ui),
             }
         });
     }
