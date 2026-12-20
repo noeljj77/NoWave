@@ -86,6 +86,11 @@ pub async fn run(
     }
 }
 
+fn set_playing(status: super::Status) {
+    let playing = matches!(status, super::Status::Playing | super::Status::Buffering);
+    super::PLAYING.store(playing, std::sync::atomic::Ordering::Relaxed);
+}
+
 async fn sleep_until(at: Option<tokio::time::Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -128,6 +133,7 @@ fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut boo
             }
         }
         Ok(Incoming::PlaybackState(s)) => {
+            set_playing(s.status);
             let track = s.item.as_ref().and_then(Track::from_entity);
             art.want(track.as_ref());
             out.metadata = has_metadata(&track);
@@ -146,7 +152,10 @@ fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut boo
             out.metadata = has_metadata(&track);
             player(PlayerEvent::Track(track));
         }
-        Ok(Incoming::PlaybackChanged { status }) => player(PlayerEvent::Status(status)),
+        Ok(Incoming::PlaybackChanged { status }) => {
+            set_playing(status);
+            player(PlayerEvent::Status(status));
+        }
         Ok(Incoming::PositionSync { position }) => player(PlayerEvent::Position(position)),
         Ok(Incoming::VolumeChanged { volume }) => player(PlayerEvent::Volume(volume)),
         Ok(Incoming::OptionsChanged { options }) => player(PlayerEvent::Options(options)),

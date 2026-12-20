@@ -57,6 +57,9 @@ pub enum PlayerEvent {
     Art { url: String, image: Arc<egui::ColorImage> },
 }
 
+/// Whether Soloist is playing, for the media keys and tray menu.
+pub static PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug)]
 pub enum Cmd {
     Start,

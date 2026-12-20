@@ -44,6 +44,12 @@ impl Icon {
     }
 }
 
+/// NoWave's window icon.
+pub fn app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/nowave.png")).expect("bundled icon").into_rgba8();
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
 /// egui fonts plus Windows fonts loaded on demand: the media icon font at startup, and a
 /// script's font only when a title first needs it (CJK fonts are 13+ MB each).
 pub struct Fonts {
@@ -831,6 +837,14 @@ fn fmt_time(ms: f64) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Close-to-tray: the window hides and only the tray's Quit exits.
+        if ctx.input(|i| i.viewport().close_requested())
+            && crate::tray::READY.load(std::sync::atomic::Ordering::Acquire)
+            && !crate::tray::QUITTING.load(std::sync::atomic::Ordering::Acquire)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::tray::hide_main();
+        }
         while let Ok(event) = self.events.try_recv() {
             self.apply(event, &ctx);
         }

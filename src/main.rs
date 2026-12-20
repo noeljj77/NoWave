@@ -4,6 +4,7 @@ mod auth;
 mod cache;
 mod config;
 mod soloist;
+mod tray;
 mod ui;
 mod webapi;
 
@@ -14,6 +15,9 @@ const IMAGE_CACHE_CAP: u64 = 100 * 1024 * 1024;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt().with_target(false).init();
+    if tray::activate_existing() {
+        return Ok(());
+    }
 
     let (cfg, config_warning) = config::load();
     let supervisor = RefCell::new(None);
@@ -22,7 +26,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("NoWave")
             .with_inner_size([720.0, 560.0])
-            .with_min_inner_size([560.0, 420.0]),
+            .with_min_inner_size([560.0, 420.0])
+            .with_icon(ui::app_icon()),
         ..Default::default()
     };
 
@@ -36,6 +41,7 @@ fn main() -> eframe::Result {
             let images = cache::ImageCache::new(cfg.cache.image_dir.clone(), IMAGE_CACHE_CAP);
             let (cmd, handle) = soloist::spawn(cfg.soloist.clone(), images, notify);
             let _ = cmd.send(Cmd::Start);
+            tray::spawn(cmd.clone());
             let fonts = ui::Fonts::new(&cc.egui_ctx);
             let app = ui::App::new(rx, cmd.clone(), web, &cfg, config_warning, fonts);
             *supervisor.borrow_mut() = Some((cmd, handle));
@@ -43,6 +49,7 @@ fn main() -> eframe::Result {
         }),
     );
 
+    tray::shutdown();
     // Window closed: stop Soloist before the process exits.
     if let Some((cmd, handle)) = supervisor.into_inner() {
         let _ = cmd.send(Cmd::Quit);
