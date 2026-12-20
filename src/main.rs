@@ -19,8 +19,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NoWave")
-            .with_inner_size([720.0, 300.0])
-            .with_min_inner_size([560.0, 260.0]),
+            .with_inner_size([720.0, 560.0])
+            .with_min_inner_size([560.0, 420.0]),
         ..Default::default()
     };
 

@@ -14,6 +14,7 @@ pub enum Incoming {
     PositionSync { position: Position },
     VolumeChanged { volume: f32 },
     OptionsChanged { options: Options },
+    QueueChanged { #[serde(default)] upcoming: Vec<QueueEntry> },
     Error { message: String },
     #[serde(other)]
     Other,
@@ -83,6 +84,43 @@ impl Repeat {
             Repeat::Context => Repeat::Track,
             Repeat::Track => Repeat::Off,
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct QueueEntry {
+    pub uid: String,
+    pub source: Source,
+    pub item: Entity,
+}
+
+/// Where an upcoming entry comes from.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// Added with "add to queue"; plays before the rest.
+    Queue,
+    #[default]
+    Context,
+    Autoplay,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One row of the queue view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueItem {
+    pub uid: String,
+    pub source: Source,
+    pub track: Track,
+}
+
+impl QueueItem {
+    /// None for entries Soloist sends without metadata (no URI or no name).
+    pub fn from_entry(e: &QueueEntry) -> Option<Self> {
+        let track = Track::from_entity(&e.item).filter(|t| !t.title.is_empty())?;
+        Some(QueueItem { uid: e.uid.clone(), source: e.source, track })
     }
 }
 
@@ -194,6 +232,7 @@ pub enum Control {
     Shuffle(bool),
     Repeat(Repeat),
     GetState,
+    GetQueue(u32),
 }
 
 impl Control {
@@ -216,6 +255,7 @@ impl Control {
             Control::Volume(v) => vec![cmd("set_volume", json!({ "volume": v.min(100) }))],
             Control::Shuffle(on) => vec![cmd("set_shuffle", json!({ "enabled": on }))],
             Control::GetState => vec![cmd("get_state", none)],
+            Control::GetQueue(limit) => vec![cmd("get_queue", json!({ "limit": limit }))],
             Control::Repeat(mode) => {
                 let ctx = |on| cmd("set_repeat_context", json!({ "enabled": on }));
                 let trk = |on| cmd("set_repeat_track", json!({ "enabled": on }));
@@ -266,6 +306,21 @@ mod tests {
         assert_eq!(paused.now_ms(5000.0), 1000.0);
         let playing = Position { position_ms: 1000.0, timestamp_ms: 0.0, speed: 1.0 };
         assert_eq!(playing.now_ms(5000.0), 5000.0); // anchor is decades old, so clamps to the end
+    }
+
+    #[test]
+    fn parses_queue_changed() {
+        let msg = r#"{"type":"queue_changed","previous":[],"upcoming":[
+            {"uid":"q1","source":"queue","item":{"uri":"spotify:track:a","decorations":{"identity":{"name":"A"}}}},
+            {"uid":"c1","source":"context","item":{"uri":"spotify:track:b","decorations":{"identity":{"name":"B"}}}},
+            {"uid":"x","source":"autoplay","item":{"uri":""}},
+            {"uid":"m","source":"context","item":{"uri":"spotify:media:5BQ2"}}]}"#;
+        let Incoming::QueueChanged { upcoming } = serde_json::from_str(msg).unwrap() else { panic!() };
+        let items: Vec<_> = upcoming.iter().filter_map(QueueItem::from_entry).collect();
+        assert_eq!(items.len(), 2); // entries without a URI or a name are skipped
+        assert_eq!((items[0].source, items[0].track.title.as_str()), (Source::Queue, "A"));
+        assert_eq!(items[1].source, Source::Context);
+        assert_eq!(Control::GetQueue(50).messages()[0], json!({"type":"command","command":"get_queue","limit":50}));
     }
 
     #[test]

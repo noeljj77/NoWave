@@ -1,6 +1,6 @@
 //! Client for Soloist's local WebSocket API. Reconnects until the task is aborted.
 
-use super::model::{Control, Incoming, Track};
+use super::model::{Control, Incoming, QueueItem, Track};
 use super::{Event, Notifier, PlayerEvent};
 use crate::cache::ImageCache;
 use futures_util::{SinkExt, StreamExt};
@@ -9,6 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+/// Broadcast queue_changed events stop at this many upcoming entries.
+const BROADCAST_QUEUE_CAP: usize = 10;
+/// How many upcoming entries NoWave asks for with get_queue.
+const QUEUE_LIMIT: u32 = 50;
 
 pub async fn run(
     data_dir: std::path::PathBuf,
@@ -26,13 +31,14 @@ pub async fn run(
                     tracing::info!(%url, "connected to Soloist");
                     delay = min;
                     art.last = None; // the UI dropped its art when the socket closed
+                    let mut queue_pending = false;
                     notify.send(Event::Socket(true));
                     loop {
                         tokio::select! {
                             msg = socket.next() => match msg {
                                 Some(Ok(Message::Text(text))) => {
-                                    if handle(text.as_str(), &notify, &mut art) {
-                                        let _ = send(&mut socket, Control::GetState).await;
+                                    for c in handle(text.as_str(), &notify, &mut art, &mut queue_pending) {
+                                        let _ = send(&mut socket, c).await;
                                     }
                                 }
                                 Some(Ok(_)) => {}
@@ -72,14 +78,18 @@ where
     Ok(())
 }
 
-/// Forwards one message to the UI. Returns true when a fresh full state should be requested.
-fn handle(text: &str, n: &Notifier, art: &mut ArtLoader) -> bool {
+/// Forwards one message to the UI and returns any requests to send back.
+/// `queue_pending` is set while a get_queue reply (also a queue_changed) is outstanding.
+fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut bool) -> Vec<Control> {
     let player = |e| n.send(Event::Player(e));
     match serde_json::from_str::<Incoming>(text) {
         Ok(Incoming::AuthState { logged_in }) => {
             tracing::info!(logged_in, "auth_state");
             n.send(Event::Auth { logged_in });
-            return logged_in;
+            if logged_in {
+                *queue_pending = true;
+                return vec![Control::GetState, Control::GetQueue(QUEUE_LIMIT)];
+            }
         }
         Ok(Incoming::PlaybackState(s)) => {
             let track = s.item.as_ref().and_then(Track::from_entity);
@@ -102,11 +112,20 @@ fn handle(text: &str, n: &Notifier, art: &mut ArtLoader) -> bool {
         Ok(Incoming::PositionSync { position }) => player(PlayerEvent::Position(position)),
         Ok(Incoming::VolumeChanged { volume }) => player(PlayerEvent::Volume(volume)),
         Ok(Incoming::OptionsChanged { options }) => player(PlayerEvent::Options(options)),
+        Ok(Incoming::QueueChanged { upcoming }) => {
+            let is_reply = std::mem::take(queue_pending);
+            if !is_reply && upcoming.len() >= BROADCAST_QUEUE_CAP {
+                // Truncated broadcast: fetch the longer list instead of showing a cut-off one.
+                *queue_pending = true;
+                return vec![Control::GetQueue(QUEUE_LIMIT)];
+            }
+            player(PlayerEvent::Queue(upcoming.iter().filter_map(QueueItem::from_entry).collect()));
+        }
         Ok(Incoming::Error { message }) => tracing::warn!(%message, "Soloist error"),
         Ok(Incoming::Other) => {}
         Err(e) => tracing::debug!(%e, "unparsed Soloist message"),
     }
-    false
+    Vec::new()
 }
 
 struct ArtLoader {

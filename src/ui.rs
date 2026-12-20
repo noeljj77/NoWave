@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::soloist::model::{Control, Options, Position, Repeat, Status, Track};
+use crate::soloist::model::{Control, Options, Position, QueueItem, Repeat, Source, Status, Track};
 use crate::soloist::{Cmd, Event, PlayerEvent, Proc};
 use egui::{Color32, FontFamily, RichText, Slider, TextureHandle, TextureOptions};
 use std::sync::mpsc::Receiver;
@@ -85,6 +85,7 @@ struct Player {
     art: Option<(String, TextureHandle)>,
     seek_drag: Option<f64>,
     volume_drag: Option<f32>,
+    queue: Vec<QueueItem>,
 }
 
 impl Player {
@@ -173,6 +174,7 @@ impl App {
             PlayerEvent::Position(pos) => p.position = pos,
             PlayerEvent::Volume(v) => p.volume = v,
             PlayerEvent::Options(o) => p.options = o,
+            PlayerEvent::Queue(q) => p.queue = q,
             PlayerEvent::Art { url, image } => {
                 if p.track.as_ref().and_then(|t| t.art_url.as_ref()) == Some(&url) {
                     let tex = ctx.load_texture("album-art", (*image).clone(), TextureOptions::LINEAR);
@@ -406,6 +408,59 @@ impl App {
     }
 }
 
+impl App {
+    fn queue(&self, ui: &mut egui::Ui) {
+        let queue = &self.player.queue;
+        ui.horizontal(|ui| {
+            ui.heading("Queue");
+            if !queue.is_empty() {
+                ui.label(RichText::new(format!("{} upcoming", queue.len())).weak());
+            }
+        });
+        if queue.is_empty() {
+            ui.label(RichText::new("The queue is empty.").weak());
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let mut section = None;
+            for (i, item) in queue.iter().enumerate() {
+                if section != Some(item.source) {
+                    section = Some(item.source);
+                    ui.add_space(6.0);
+                    let title = match item.source {
+                        Source::Queue => "Next in queue",
+                        Source::Autoplay => "Autoplay",
+                        Source::Context | Source::Unknown => "Next up",
+                    };
+                    ui.label(RichText::new(title).strong());
+                }
+                queue_row(ui, i + 1, &item.track);
+            }
+        });
+    }
+}
+
+fn queue_row(ui: &mut egui::Ui, n: usize, t: &Track) {
+    ui.horizontal(|ui| {
+        ui.add_sized([28.0, 18.0], egui::Label::new(RichText::new(n.to_string()).weak().monospace()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(fmt_time(t.duration_ms)).weak().monospace());
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if t.explicit {
+                    ui.label(RichText::new(" E ").small().strong().background_color(GREY).color(Color32::BLACK))
+                        .on_hover_text("Explicit");
+                }
+                let text = if t.artists.is_empty() {
+                    RichText::new(&t.title)
+                } else {
+                    RichText::new(format!("{}  ·  {}", t.title, t.artists))
+                };
+                ui.add(egui::Label::new(text).truncate());
+            });
+        });
+    });
+}
+
 fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
@@ -422,11 +477,22 @@ impl eframe::App for App {
             self.apply(event, &ctx);
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        let ready = self.socket && self.logged_in == Some(true);
+        egui::Panel::top("header").show(ui, |ui| {
+            ui.add_space(4.0);
             self.header(ui);
-            ui.separator();
-            if self.socket && self.logged_in == Some(true) {
+            ui.add_space(4.0);
+        });
+        if ready {
+            egui::Panel::bottom("now-playing").resizable(false).show(ui, |ui| {
+                ui.add_space(8.0);
                 self.now_playing(ui);
+                ui.add_space(4.0);
+            });
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            if ready {
+                self.queue(ui);
             }
         });
     }

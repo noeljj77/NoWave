@@ -6,7 +6,7 @@ mod ws;
 
 use crate::cache::ImageCache;
 use crate::config::SoloistConfig;
-use model::{Control, Options, Position, Status, Track};
+use model::{Control, Options, Position, QueueItem, Status, Track};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,6 +50,7 @@ pub enum PlayerEvent {
     Position(Position),
     Volume(f32),
     Options(Options),
+    Queue(Vec<QueueItem>),
     Art { url: String, image: Arc<egui::ColorImage> },
 }
 
