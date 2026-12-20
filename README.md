@@ -53,6 +53,21 @@ cargo build --release
 
 Use `cargo run` for a debug build that keeps a console window with logs.
 
+## Install as a desktop app
+
+Download `NoWave-<version>-windows-x64.zip` from the GitHub Releases page, or build it yourself
+(see above), and unzip it. Then run this in that folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+This copies NoWave to `%LOCALAPPDATA%\Programs\NoWave` and adds Start menu and desktop
+shortcuts. It also creates `config.toml` there for your Client ID. Run it again to update, or
+with `-Uninstall` to remove the app (your `config.toml` is kept). Soloist is not included:
+download it separately as described in Setup. The exe is unsigned, so Windows SmartScreen may
+warn the first time you run it.
+
 ## Pairing
 
 The first time, Soloist uses a new, empty data folder, so it isn't signed in. NoWave shows
