@@ -2,19 +2,39 @@ use crate::config::Config;
 use crate::soloist::model::{Control, Options, Position, QueueItem, Repeat, Source, Status, Track};
 use crate::soloist::{Cmd, Event, PlayerEvent, Proc};
 use crate::webapi::{Account, Item, SearchResults, WebCmd, WebEvent};
-use egui::{Color32, FontFamily, RichText, Slider, TextureHandle, TextureOptions};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, WidgetInfo, pos2, vec2,
+};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
-const ART_SIZE: f32 = 96.0;
+const ART_SIZE: f32 = 56.0;
 /// Official white full logo (Spotify design guidelines: monochrome white on dark backgrounds,
 /// at least 70 px wide, clear space of half the icon height, never on top of artwork).
 const LOGO_PNG: &[u8] = include_bytes!("../assets/spotify-full-logo-white.png");
-const LOGO_HEIGHT: f32 = 24.0;
+const LOGO_HEIGHT: f32 = 22.0;
 const ICON_FONTS: [&str; 2] = [r"C:\Windows\Fonts\segmdl2.ttf", r"C:\Windows\Fonts\SegoeIcons.ttf"];
+const UI_FONT: &str = r"C:\Windows\Fonts\segoeui.ttf";
+const UI_SEMIBOLD_FONT: &str = r"C:\Windows\Fonts\seguisb.ttf";
+
+// Black and white only: one black ground, three raised greys, white and one muted text tone.
+const BG: Color32 = Color32::BLACK;
+const SURFACE: Color32 = Color32::from_gray(0x12);
+const RAISED: Color32 = Color32::from_gray(0x1F);
+const HOVER: Color32 = Color32::from_gray(0x2A);
+const ROW_HOVER: Color32 = Color32::from_gray(0x1A);
+const POPUP: Color32 = Color32::from_gray(0x28);
+const RAIL: Color32 = Color32::from_gray(0x4D);
+const OUTLINE: Color32 = Color32::from_gray(0x72);
+const TEXT: Color32 = Color32::WHITE;
+/// Secondary text: 10:1 on black, 9:1 on the content surface.
+const MUTED: Color32 = Color32::from_gray(0xB3);
 
 /// Media icons: a Segoe MDL2 Assets glyph and a text fallback.
 #[derive(Clone, Copy)]
@@ -27,6 +47,13 @@ enum Icon {
     RepeatAll,
     RepeatOne,
     Volume,
+    Mute,
+    More,
+    Search,
+    Refresh,
+    Warning,
+    Info,
+    Music,
 }
 
 impl Icon {
@@ -40,6 +67,13 @@ impl Icon {
             Icon::RepeatAll => ("\u{E8EE}", "Repeat"),
             Icon::RepeatOne => ("\u{E8ED}", "Repeat 1"),
             Icon::Volume => ("\u{E767}", "Vol"),
+            Icon::Mute => ("\u{E74F}", "Muted"),
+            Icon::More => ("\u{E712}", "Menu"),
+            Icon::Search => ("\u{E721}", ""),
+            Icon::Refresh => ("\u{E72C}", "Refresh"),
+            Icon::Warning => ("\u{E7BA}", "!"),
+            Icon::Info => ("\u{E946}", "i"),
+            Icon::Music => ("\u{E8D6}", ""),
         }
     }
 }
@@ -50,7 +84,11 @@ pub fn app_icon() -> egui::IconData {
     egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }
 
-/// egui fonts plus Windows fonts loaded on demand: the media icon font at startup, and a
+fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// egui fonts plus Windows fonts: Segoe UI for text and the media icon font at startup, and a
 /// script's font only when a title first needs it (CJK fonts are 13+ MB each).
 pub struct Fonts {
     defs: egui::FontDefinitions,
@@ -60,17 +98,33 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn new(ctx: &egui::Context) -> Self {
-        let mut fonts = Fonts { defs: egui::FontDefinitions::default(), loaded: Vec::new(), icons: false };
-        if let Some(bytes) = ICON_FONTS.iter().find_map(|p| std::fs::read(p).ok()) {
-            fonts.defs.font_data.insert("icons".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            fonts.defs.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
-            fonts.icons = true;
-            ctx.set_fonts(fonts.defs.clone());
+        let mut defs = egui::FontDefinitions::default();
+        let add = |defs: &mut egui::FontDefinitions, name: &str, path: &str| {
+            let bytes = std::fs::read(path).ok()?;
+            defs.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            Some(())
+        };
+        let ui = add(&mut defs, "ui", UI_FONT).is_some();
+        let semi = add(&mut defs, "ui-semibold", UI_SEMIBOLD_FONT).is_some();
+        let icons = ICON_FONTS.iter().any(|p| add(&mut defs, "icons", p).is_some());
+
+        let proportional = defs.families.entry(FontFamily::Proportional).or_default();
+        if ui {
+            proportional.insert(0, "ui".into());
         }
-        fonts
+        let mut strong = proportional.clone();
+        if semi {
+            strong.insert(0, "ui-semibold".into());
+        }
+        defs.families.insert(FontFamily::Name("semibold".into()), strong);
+        if icons {
+            defs.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
+        }
+        ctx.set_fonts(defs.clone());
+        Fonts { defs, loaded: Vec::new(), icons }
     }
 
-    /// Loads fallback fonts for any script in `text` that egui's fonts lack.
+    /// Loads fallback fonts for any script in `text` that the text fonts lack.
     fn cover(&mut self, ctx: &egui::Context, text: &str) {
         let mut changed = false;
         for (file, index) in text.chars().filter_map(fallback_font) {
@@ -81,9 +135,12 @@ impl Fonts {
             let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) else { continue };
             let mut data = egui::FontData::from_owned(bytes);
             data.index = index;
-            self.defs.font_data.insert(file.into(), std::sync::Arc::new(data));
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                self.defs.families.entry(family).or_default().push(file.into());
+            self.defs.font_data.insert(file.into(), Arc::new(data));
+            let icons = FontFamily::Name("icons".into());
+            for (family, fonts) in self.defs.families.iter_mut() {
+                if *family != icons {
+                    fonts.push(file.into());
+                }
             }
             tracing::info!(file, "loaded fallback font");
             changed = true;
@@ -94,7 +151,7 @@ impl Fonts {
     }
 }
 
-/// The Windows font (file, collection index) for scripts egui's built-in fonts don't cover.
+/// The Windows font (file, collection index) for scripts the text fonts don't cover.
 fn fallback_font(c: char) -> Option<(&'static str, u32)> {
     match c as u32 {
         0x0590..=0x06FF | 0x0750..=0x077F | 0xFB1D..=0xFEFF => Some(("segoeui.ttf", 0)), // Hebrew, Arabic
@@ -102,14 +159,63 @@ fn fallback_font(c: char) -> Option<(&'static str, u32)> {
         0x0E00..=0x0E7F => Some(("LeelawUI.ttf", 0)), // Thai
         0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Some(("malgun.ttf", 0)), // Korean
         0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF => Some(("YuGothR.ttc", 0)), // CJK
+        0x2600..=0x27BF | 0x1F000..=0x1FAFF => Some(("seguiemj.ttf", 0)), // emoji, drawn in one colour
         _ => None,
     }
 }
 
-const GREY: Color32 = Color32::from_rgb(140, 140, 150);
-const AMBER: Color32 = Color32::from_rgb(232, 170, 60);
-const BLUE: Color32 = Color32::from_rgb(90, 150, 255);
-const RED: Color32 = Color32::from_rgb(235, 90, 90);
+/// The black-and-white theme, applied regardless of the Windows light/dark setting.
+pub fn install_style(ctx: &egui::Context) {
+    use egui::TextStyle;
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.text_styles = [
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Heading, semibold(20.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(14.0, 6.0);
+        s.interaction.selectable_labels = false;
+
+        let v = &mut s.visuals;
+        v.dark_mode = true;
+        v.override_text_color = None;
+        v.panel_fill = BG;
+        v.window_fill = POPUP;
+        v.window_stroke = Stroke::NONE;
+        v.faint_bg_color = SURFACE;
+        v.extreme_bg_color = RAISED;
+        v.hyperlink_color = TEXT;
+        v.warn_fg_color = TEXT;
+        v.error_fg_color = TEXT;
+        v.selection.bg_fill = Color32::from_gray(0x5A);
+        v.selection.stroke = Stroke::new(1.0, TEXT);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(6);
+
+        let w = &mut v.widgets;
+        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_stroke = Stroke::new(1.0, HOVER);
+        w.noninteractive.bg_fill = SURFACE;
+        for (state, fill, fg) in [
+            (&mut w.inactive, RAISED, MUTED),
+            (&mut w.hovered, Color32::from_gray(0x3E), TEXT),
+            (&mut w.active, Color32::from_gray(0x4A), TEXT),
+            (&mut w.open, Color32::from_gray(0x3E), TEXT),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::NONE;
+            state.fg_stroke = Stroke::new(1.5, fg);
+            state.corner_radius = CornerRadius::same(4);
+            state.expansion = 0.0;
+        }
+    });
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -174,6 +280,31 @@ impl Player {
     }
 }
 
+/// How the status indicator draws: a filled dot, a ring, or an alert.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Ready,
+    Waiting,
+    Attention,
+    Alert,
+}
+
+/// A message shown in a strip under the header. Alerts are inverted (black on white).
+struct Notice {
+    alert: bool,
+    text: String,
+    link: Option<(&'static str, &'static str)>,
+}
+
+/// One row of a track or library list.
+struct Row<'a> {
+    number: Option<usize>,
+    title: &'a str,
+    subtitle: &'a str,
+    explicit: bool,
+    duration_ms: Option<f64>,
+}
+
 impl App {
     pub fn new(
         events: Receiver<Event>,
@@ -216,7 +347,17 @@ impl App {
         if self.fonts.icons {
             RichText::new(glyph).family(FontFamily::Name("icons".into())).size(size)
         } else {
-            RichText::new(word)
+            RichText::new(word).size(size.min(13.0))
+        }
+    }
+
+    /// Paints an icon centred on `at`.
+    fn paint_icon(&self, painter: &egui::Painter, at: egui::Pos2, icon: Icon, size: f32, color: Color32) {
+        let (glyph, word) = icon.glyph();
+        if self.fonts.icons {
+            painter.text(at, Align2::CENTER_CENTER, glyph, FontId::new(size, FontFamily::Name("icons".into())), color);
+        } else {
+            painter.text(at, Align2::CENTER_CENTER, word, FontId::proportional(11.0), color);
         }
     }
 
@@ -334,147 +475,223 @@ impl App {
         }
     }
 
-    fn status(&self) -> (Color32, String) {
+    fn ready(&self) -> bool {
+        self.socket && self.logged_in == Some(true)
+    }
+
+    /// Short status for the header, and the full sentence for its tooltip.
+    fn status(&self) -> (Mark, &'static str, String) {
         match &self.proc {
-            Proc::NotRunning => (GREY, "Not running".into()),
-            Proc::Starting => (AMBER, "Starting Soloistâ€¦".into()),
-            Proc::Stopping => (AMBER, "Stopping Soloistâ€¦".into()),
-            Proc::BuildExpired => (
-                RED,
-                "Build expired: this Soloist build is older than 90 days. \
-                 Download a new build and replace soloist.exe."
-                    .into(),
-            ),
-            Proc::Failed(msg) => (RED, msg.clone()),
+            Proc::NotRunning => (Mark::Waiting, "Stopped", "Soloist isn't running. Start it from the menu.".into()),
+            Proc::Starting => (Mark::Waiting, "Starting", "Starting Soloist…".into()),
+            Proc::Stopping => (Mark::Waiting, "Stopping", "Stopping Soloist…".into()),
+            Proc::BuildExpired => (Mark::Alert, "Build expired", "This Soloist build has expired.".into()),
+            Proc::Failed(msg) => (Mark::Alert, "Error", msg.clone()),
             Proc::Running { pid, external } => {
-                let suffix = if *external {
-                    format!(" (using the Soloist already running, PID {pid})")
+                let external_note = if *external {
+                    format!(" Using the Soloist that was already running (PID {pid}).")
                 } else {
                     String::new()
                 };
                 match (self.socket, self.logged_in) {
-                    (true, Some(true)) => (BLUE, format!("Ready{suffix}")),
-                    (true, Some(false)) => (
-                        AMBER,
-                        format!(
-                            "Not paired: open Spotify on your phone and select {}{suffix}",
-                            self.device_name
-                        ),
-                    ),
-                    _ if *external => (
-                        RED,
-                        format!("Soloist is already running outside NoWave (PID {pid}); connecting to itâ€¦"),
-                    ),
-                    _ => (AMBER, "Connecting to Soloistâ€¦".into()),
+                    (true, Some(true)) => (Mark::Ready, "Ready", format!("Connected to {}.{external_note}", self.device_name)),
+                    (true, Some(false)) => (Mark::Attention, "Not paired", format!("Not paired.{external_note}")),
+                    _ => (Mark::Waiting, "Connecting", format!("Connecting to Soloist…{external_note}")),
                 }
             }
         }
+    }
+
+    fn notices(&self) -> Vec<Notice> {
+        let mut out = Vec::new();
+        match &self.proc {
+            Proc::BuildExpired => out.push(Notice {
+                alert: true,
+                text: "This Soloist build is older than 90 days. Download a new build and replace soloist.exe.".into(),
+                link: Some(("Download Soloist", DOWNLOADS_URL)),
+            }),
+            Proc::Failed(msg) => out.push(Notice { alert: true, text: msg.clone(), link: None }),
+            Proc::Running { .. } if self.socket && self.logged_in == Some(false) => out.push(Notice {
+                alert: false,
+                text: format!("Not paired. Open Spotify on your phone, tap the devices icon and select {}.", self.device_name),
+                link: None,
+            }),
+            _ => {}
+        }
+        if let Some(w) = &self.config_warning {
+            out.push(Notice { alert: false, text: w.clone(), link: None });
+        }
+        if let Some(e) = &self.soloist_error {
+            out.push(Notice { alert: false, text: format!("Soloist couldn't do that: {e}"), link: None });
+        }
+        out
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading("NoWave");
-            ui.label(RichText::new("A lightweight player for Spotify").weak());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let busy = matches!(self.proc, Proc::Starting | Proc::Stopping);
-                let running = matches!(self.proc, Proc::Running { .. });
-                let stop_label = match self.proc {
-                    Proc::Running { external: true, .. } => "Disconnect",
-                    _ => "Stop Soloist",
-                };
-                if ui.add_enabled(!busy && running, egui::Button::new(stop_label)).clicked() {
-                    let _ = self.cmd.send(Cmd::Stop);
+            ui.set_min_height(32.0);
+            ui.label(RichText::new("NoWave").font(semibold(16.0)).color(TEXT))
+                .on_hover_text("A lightweight player for Spotify");
+            ui.add_space(10.0);
+            for (tab, label) in
+                [(Tab::Queue, "Queue"), (Tab::Search, "Search"), (Tab::Playlists, "Playlists"), (Tab::Liked, "Liked Songs")]
+            {
+                if chip(ui, self.tab == tab, label).clicked() {
+                    self.tab = tab;
                 }
-                if ui.add_enabled(!busy && !running, egui::Button::new("Start Soloist")).clicked() {
-                    let _ = self.cmd.send(Cmd::Start);
-                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.menu(ui);
+                ui.add_space(4.0);
+                let (mark, short, long) = self.status();
+                status_mark(ui, mark, short).on_hover_text(long);
             });
         });
-
-        let (color, text) = self.status();
-        ui.horizontal_wrapped(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 5.0, color);
-            ui.label(text);
-        });
-        if self.proc == Proc::BuildExpired {
-            ui.hyperlink_to("Download a new Soloist build", DOWNLOADS_URL);
-        }
-        if let Some(w) = &self.config_warning {
-            ui.colored_label(AMBER, w);
-        }
-        if let Some(e) = &self.soloist_error {
-            ui.colored_label(AMBER, format!("Soloist: {e}"));
+        for notice in self.notices() {
+            ui.add_space(8.0);
+            self.notice(ui, &notice);
         }
     }
 
-    fn now_playing(&mut self, ui: &mut egui::Ui) {
-        let Some(track) = self.player.track.clone() else {
-            ui.label(RichText::new(format!(
-                "Nothing playing. Start something in Spotify and pick {}.",
-                self.device_name
-            )).weak());
-            return;
-        };
-
-        ui.horizontal(|ui| {
-            match &self.player.art {
-                Some((url, tex)) if track.art_url.as_ref() == Some(url) => {
-                    ui.add(egui::Image::from_texture(tex).fit_to_exact_size(egui::vec2(ART_SIZE, ART_SIZE)).corner_radius(4));
+    fn notice(&self, ui: &mut egui::Ui, n: &Notice) {
+        let (fill, fg, icon) = if n.alert { (TEXT, BG, Icon::Warning) } else { (RAISED, TEXT, Icon::Info) };
+        Frame::new().fill(fill).corner_radius(6).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(self.icon(icon, 13.0).color(fg));
+                ui.label(RichText::new(&n.text).color(fg));
+                if let Some((label, url)) = n.link {
+                    ui.hyperlink_to(RichText::new(label).font(semibold(14.0)).color(fg).underline(), url);
                 }
-                _ => {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ART_SIZE, ART_SIZE), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 4, ui.visuals().faint_bg_color);
+            });
+        });
+    }
+
+    /// The ⋯ menu: account and Soloist actions.
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        let label = self.icon(Icon::More, 16.0);
+        ui.menu_button(label, |ui| {
+            ui.set_min_width(200.0);
+            match &self.account {
+                Account::LoggedIn { name, .. } => {
+                    ui.label(RichText::new(format!("Logged in as {name}")).small().color(MUTED));
+                    if ui.button(RichText::new("Log out").color(TEXT)).clicked() {
+                        let _ = self.web.send(WebCmd::Logout);
+                        ui.close();
+                    }
+                }
+                Account::LoggedOut => {
+                    if ui.button(RichText::new("Log in to Spotify").color(TEXT)).clicked() {
+                        self.login();
+                        ui.close();
+                    }
+                }
+                Account::LoggingIn => {
+                    ui.label(RichText::new("Finishing login in your browser…").small().color(MUTED));
+                }
+                Account::NotConfigured => {
+                    ui.label(RichText::new("Add a Client ID to config.toml to log in.").small().color(MUTED));
                 }
             }
-            let logo = self.logo(ui.ctx());
-            let logo_size = logo.as_ref().map_or(egui::Vec2::ZERO, |t| {
-                let s = t.resolution_vec2();
-                egui::vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT)
-            });
-            let clear = LOGO_HEIGHT / 2.0;
-            let info_width = (ui.available_width() - logo_size.x - 2.0 * clear).max(120.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(info_width);
-                ui.horizontal(|ui| {
-                    if track.explicit {
-                        ui.label(RichText::new(" E ").small().strong().background_color(GREY).color(Color32::BLACK))
-                            .on_hover_text("Explicit");
-                    }
-                    ui.add(egui::Label::new(RichText::new(&track.title).strong().size(16.0)).truncate());
-                });
-                ui.add(egui::Label::new(&track.artists).truncate());
-                ui.add(egui::Label::new(RichText::new(&track.album).weak()).truncate());
-                if let Some(url) = track.web_url() {
-                    ui.hyperlink_to(RichText::new("OPEN SPOTIFY").small(), url);
+            ui.separator();
+            let busy = matches!(self.proc, Proc::Starting | Proc::Stopping);
+            let running = matches!(self.proc, Proc::Running { .. });
+            let stop_label = match self.proc {
+                Proc::Running { external: true, .. } => "Disconnect from Soloist",
+                _ => "Stop Soloist",
+            };
+            if running {
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(stop_label).color(TEXT))).clicked() {
+                    let _ = self.cmd.send(Cmd::Stop);
+                    ui.close();
                 }
+            } else if ui.add_enabled(!busy, egui::Button::new(RichText::new("Start Soloist").color(TEXT))).clicked() {
+                let _ = self.cmd.send(Cmd::Start);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Account and Soloist");
+    }
+
+    fn login(&mut self) {
+        self.web_error = None;
+        let _ = self.web.send(WebCmd::Login);
+    }
+
+    fn now_playing(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let side = (width * 0.3).floor();
+        let centre = width - 2.0 * side;
+        let height = 64.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(vec2(side, height), Layout::left_to_right(Align::Center), |ui| self.track_info(ui));
+            ui.allocate_ui_with_layout(vec2(centre, height), Layout::top_down(Align::Center), |ui| {
+                self.controls(ui);
+                self.progress(ui);
             });
-            if let Some(logo) = logo {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    ui.add_space(clear);
-                    ui.add(egui::Image::from_texture(&logo).fit_to_exact_size(logo_size))
-                        .on_hover_text("Content provided by Spotify");
-                });
+            ui.allocate_ui_with_layout(vec2(side, height), Layout::top_down(Align::Max), |ui| self.attribution_and_volume(ui));
+        });
+    }
+
+    fn track_info(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = vec2(12.0, 2.0);
+        let track = self.player.track.clone();
+        match (&track, &self.player.art) {
+            (Some(t), Some((url, tex))) if t.art_url.as_ref() == Some(url) => {
+                ui.add(egui::Image::from_texture(tex).fit_to_exact_size(vec2(ART_SIZE, ART_SIZE)).corner_radius(4));
+            }
+            _ => {
+                let (rect, _) = ui.allocate_exact_size(vec2(ART_SIZE, ART_SIZE), Sense::hover());
+                ui.painter().rect_filled(rect, 4, RAISED);
+                self.paint_icon(ui.painter(), rect.center(), Icon::Music, 20.0, MUTED);
+            }
+        }
+        ui.vertical(|ui| {
+            ui.set_max_width(ui.available_width());
+            let Some(track) = track else {
+                ui.label(RichText::new("Nothing playing").font(semibold(14.0)).color(TEXT));
+                let hint = if self.ready() {
+                    format!("Pick {} in Spotify, or play something from Search.", self.device_name)
+                } else {
+                    "Waiting for Soloist.".to_owned()
+                };
+                ui.add(egui::Label::new(RichText::new(hint).small().color(MUTED)).truncate());
+                return;
+            };
+            ui.add(egui::Label::new(RichText::new(&track.title).font(semibold(14.0)).color(TEXT)).truncate())
+                .on_hover_text(&track.title);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if track.explicit {
+                    explicit_badge(ui);
+                }
+                ui.add(egui::Label::new(RichText::new(&track.artists).small().color(MUTED)).truncate())
+                    .on_hover_text(format!("{} · {}", track.artists, track.album));
+            });
+            if let Some(url) = track.web_url() {
+                ui.hyperlink_to(RichText::new("OPEN SPOTIFY").font(semibold(10.5)).color(MUTED), url)
+                    .on_hover_text("Open this track in Spotify");
             }
         });
-
-        ui.add_space(8.0);
-        self.controls(ui);
-        self.progress(ui, &track);
-        self.volume(ui);
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         let p = &self.player;
+        let button = 32.0;
+        let play = 34.0;
+        let gap = 10.0;
+        let total = 4.0 * button + play + 4.0 * gap;
         let mut send = None;
         ui.horizontal(|ui| {
-            if ui.add_enabled(p.can("shuffle"), egui::Button::selectable(p.options.shuffle, self.icon(Icon::Shuffle, 14.0)))
-                .on_hover_text(if p.options.shuffle { "Shuffle on" } else { "Shuffle off" })
-                .clicked()
-            {
-                send = Some(Control::Shuffle(!p.options.shuffle));
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+            let shuffle = p.options.shuffle;
+            if self.toggle_button(ui, Icon::Shuffle, shuffle, p.can("shuffle"), if shuffle { "Shuffle on" } else { "Shuffle off" }).clicked() {
+                send = Some(Control::Shuffle(!shuffle));
             }
-            if ui.add_enabled(p.can("skip_prev"), egui::Button::new(self.icon(Icon::Previous, 14.0))).on_hover_text("Previous").clicked() {
+            if self.icon_button(ui, Icon::Previous, 16.0, p.can("skip_prev"), "Previous").clicked() {
                 send = Some(Control::Previous);
             }
             let (icon, tip, c, action) = if p.playing() {
@@ -482,10 +699,10 @@ impl App {
             } else {
                 (Icon::Play, "Play", Control::Play, "play")
             };
-            if ui.add_enabled(p.can(action), egui::Button::new(self.icon(icon, 20.0))).on_hover_text(tip).clicked() {
+            if self.round_button(ui, icon, play, p.can(action), tip).clicked() {
                 send = Some(c);
             }
-            if ui.add_enabled(p.can("skip_next"), egui::Button::new(self.icon(Icon::Next, 14.0))).on_hover_text("Next").clicked() {
+            if self.icon_button(ui, Icon::Next, 16.0, p.can("skip_next"), "Next").clicked() {
                 send = Some(Control::Next);
             }
             let repeat = p.options.repeat;
@@ -494,10 +711,7 @@ impl App {
                 Repeat::Context => (Icon::RepeatAll, "Repeat all"),
                 Repeat::Track => (Icon::RepeatOne, "Repeat one"),
             };
-            if ui.add_enabled(p.can("set_repeat"), egui::Button::selectable(repeat != Repeat::Off, self.icon(icon, 14.0)))
-                .on_hover_text(tip)
-                .clicked()
-            {
+            if self.toggle_button(ui, icon, repeat != Repeat::Off, p.can("set_repeat"), tip).clicked() {
                 send = Some(Control::Repeat(repeat.next()));
             }
         });
@@ -506,25 +720,25 @@ impl App {
         }
     }
 
-    fn progress(&mut self, ui: &mut egui::Ui, track: &Track) {
-        let duration = track.duration_ms.max(1.0);
-        let pos = self.player.position.now_ms(track.duration_ms);
-        let mut value = self.player.seek_drag.unwrap_or(pos);
-        let can_seek = self.player.can("seek");
-
+    fn progress(&mut self, ui: &mut egui::Ui) {
+        let duration = self.player.track.as_ref().map_or(0.0, |t| t.duration_ms);
+        let pos = self.player.position.now_ms(duration);
+        let shown = self.player.seek_drag.unwrap_or(pos);
+        let can_seek = self.player.track.is_some() && self.player.can("seek");
         let mut commit = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(fmt_time(value)).monospace());
-            let label_w = 56.0;
-            ui.spacing_mut().slider_width = (ui.available_width() - label_w).max(80.0);
-            let resp = ui.add_enabled(can_seek, Slider::new(&mut value, 0.0..=duration).show_value(false));
-            if resp.changed() {
-                self.player.seek_drag = Some(value);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let label_w = 40.0;
+            let bar_w = (ui.available_width() - 2.0 * label_w - 16.0).max(60.0);
+            time_label(ui, if duration > 0.0 { fmt_time(shown) } else { "-:--".into() }, label_w, Align::Max);
+            let (resp, value) = scrub(ui, shown, duration.max(1.0), bar_w, can_seek, "Seek");
+            if let Some(v) = value {
+                self.player.seek_drag = Some(v);
             }
             if self.player.seek_drag.is_some() && !resp.is_pointer_button_down_on() {
                 commit = self.player.seek_drag.take();
             }
-            ui.label(RichText::new(fmt_time(track.duration_ms)).monospace());
+            time_label(ui, if duration > 0.0 { fmt_time(duration) } else { "-:--".into() }, label_w, Align::Min);
         });
         if let Some(ms) = commit {
             self.control(Control::Seek(ms as u64));
@@ -539,91 +753,316 @@ impl App {
         }
     }
 
-    fn volume(&mut self, ui: &mut egui::Ui) {
+    fn attribution_and_volume(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // The logo attributes the content shown, so it appears only with a track.
+        if self.player.track.is_some()
+            && let Some(logo) = self.logo(ui.ctx())
+        {
+            let s = logo.resolution_vec2();
+            let size = vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT);
+            ui.add(egui::Image::from_texture(&logo).fit_to_exact_size(size)).on_hover_text("Content provided by Spotify");
+            // Clear space of half the logo's height before anything else.
+            ui.add_space(LOGO_HEIGHT / 2.0 + 2.0);
+        } else {
+            ui.add_space(LOGO_HEIGHT + LOGO_HEIGHT / 2.0 + 2.0);
+        }
+
         let mut value = self.player.volume_drag.unwrap_or(self.player.volume);
         let mut commit = None;
+        let enabled = self.ready();
         ui.horizontal(|ui| {
-            ui.label(self.icon(Icon::Volume, 14.0)).on_hover_text("Volume");
-            ui.spacing_mut().slider_width = 160.0;
-            let resp = ui.add(Slider::new(&mut value, 0.0..=100.0).show_value(false));
-            if resp.changed() {
-                self.player.volume_drag = Some(value);
-            }
-            if self.player.volume_drag.is_some() && !resp.is_pointer_button_down_on() {
-                commit = self.player.volume_drag.take();
-            }
-            ui.label(RichText::new(format!("{:.0}", value)).monospace());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let bar_w = (ui.available_width() - 28.0).clamp(48.0, 110.0);
+                let (resp, v) = scrub(ui, value as f64, 100.0, bar_w, enabled, "Volume");
+                if let Some(v) = v {
+                    value = v as f32;
+                    self.player.volume_drag = Some(value);
+                }
+                if self.player.volume_drag.is_some() && !resp.is_pointer_button_down_on() {
+                    commit = self.player.volume_drag.take();
+                }
+                let icon = if value < 0.5 { Icon::Mute } else { Icon::Volume };
+                ui.label(self.icon(icon, 14.0).color(MUTED)).on_hover_text(format!("Volume {value:.0}%"));
+            });
         });
         if let Some(v) = commit {
             self.player.volume = v;
             self.control(Control::Volume(v.round() as u8));
         }
     }
-}
 
-impl App {
-    fn ready(&self) -> bool {
-        self.socket && self.logged_in == Some(true)
+    fn icon_button(&self, ui: &mut egui::Ui, icon: Icon, size: f32, enabled: bool, tip: &str) -> Response {
+        ui.add_enabled(enabled, egui::Button::new(self.icon(icon, size)).frame(false).min_size(vec2(32.0, 32.0)))
+            .on_hover_text(tip)
+            .on_disabled_hover_text(tip)
     }
 
-    /// The login row shared by the Web API tabs. Returns true when logged in.
-    fn account_row(&mut self, ui: &mut egui::Ui) -> bool {
-        ui.horizontal(|ui| match &self.account {
-            Account::NotConfigured => {
-                ui.colored_label(AMBER, "Add your Client ID to config.toml ([spotify] client_id) and restart NoWave to search.");
+    /// Shuffle and repeat: white with a dot underneath when on, grey when off.
+    fn toggle_button(&self, ui: &mut egui::Ui, icon: Icon, on: bool, enabled: bool, tip: &str) -> Response {
+        let text = if on { self.icon(icon, 15.0).color(TEXT) } else { self.icon(icon, 15.0) };
+        let resp = ui
+            .add_enabled(enabled, egui::Button::new(text).frame(false).min_size(vec2(32.0, 32.0)))
+            .on_hover_text(tip)
+            .on_disabled_hover_text(tip);
+        if on && enabled {
+            ui.painter().circle_filled(pos2(resp.rect.center().x, resp.rect.bottom() - 2.0), 2.0, TEXT);
+        }
+        resp
+    }
+
+    /// The main play/pause button: a white disc with a black glyph.
+    fn round_button(&self, ui: &mut egui::Ui, icon: Icon, size: f32, enabled: bool, tip: &str) -> Response {
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(vec2(size, size), sense);
+        let grow = if enabled && resp.hovered() { 1.0 } else { 0.0 };
+        let fill = if enabled { TEXT } else { Color32::from_gray(0x5A) };
+        ui.painter().circle_filled(rect.center(), size / 2.0 + grow, fill);
+        // The play triangle's visual centre sits right of its box.
+        let nudge = if matches!(icon, Icon::Play) { vec2(1.0, 0.0) } else { Vec2::ZERO };
+        self.paint_icon(ui.painter(), rect.center() + nudge, icon, size * 0.42, BG);
+        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+        resp.on_hover_text(tip).on_disabled_hover_text(tip)
+    }
+
+    /// A list row: number (or play on hover), title over subtitle, duration at the right.
+    /// Returns true when the user asked to play it (play glyph or double-click).
+    fn row(&self, ui: &mut egui::Ui, r: Row, playable: bool) -> bool {
+        let height = if r.subtitle.is_empty() { 36.0 } else { 50.0 };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        let hovered = resp.hovered();
+        let painter = ui.painter_at(rect);
+        if hovered {
+            painter.rect_filled(rect, 4, ROW_HOVER);
+        }
+
+        let lead = Rect::from_min_size(rect.min, vec2(40.0, height));
+        let mut play = playable && resp.double_clicked();
+        if playable && hovered {
+            self.paint_icon(&painter, lead.center(), Icon::Play, 12.0, TEXT);
+            let on_lead = resp.interact_pointer_pos().is_some_and(|p| lead.contains(p));
+            play |= resp.clicked() && on_lead;
+        } else if let Some(n) = r.number {
+            painter.text(lead.center(), Align2::CENTER_CENTER, n.to_string(), FontId::proportional(13.0), MUTED);
+        }
+
+        let mut right = rect.right() - 14.0;
+        if let Some(ms) = r.duration_ms {
+            let g = painter.layout_no_wrap(fmt_time(ms), FontId::proportional(13.0), MUTED);
+            let w = g.size().x;
+            painter.galley(pos2(right - w, rect.center().y - g.size().y / 2.0), g, MUTED);
+            right -= w + 20.0;
+        }
+        let x = lead.right() + 2.0;
+        let width = (right - x).max(40.0);
+        let title = one_line(&painter, r.title, FontId::proportional(14.5), TEXT, width);
+        if r.subtitle.is_empty() {
+            painter.galley(pos2(x, rect.center().y - title.size().y / 2.0), title, TEXT);
+        } else {
+            painter.galley(pos2(x, rect.top() + 7.0), title, TEXT);
+            let mut sx = x;
+            let sy = rect.top() + 28.0;
+            if r.explicit {
+                let badge = Rect::from_min_size(pos2(sx, sy + 1.0), vec2(15.0, 15.0));
+                painter.rect_filled(badge, 2, MUTED);
+                painter.text(badge.center(), Align2::CENTER_CENTER, "E", semibold(10.0), BG);
+                sx += 21.0;
+            }
+            let sub = one_line(&painter, r.subtitle, FontId::proportional(13.0), MUTED, (width - (sx - x)).max(20.0));
+            painter.galley(pos2(sx, sy), sub, MUTED);
+        }
+        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, playable, format!("{} {}", r.title, r.subtitle)));
+        if playable {
+            resp.on_hover_text("Double-click, or click the play icon, to play on this device");
+        }
+        play
+    }
+
+    fn section(&self, ui: &mut egui::Ui, title: &str) {
+        ui.add_space(14.0);
+        ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
+        ui.add_space(4.0);
+    }
+
+    /// A centred message for a view that has nothing to show yet.
+    fn empty(&self, ui: &mut egui::Ui, title: &str, body: &str) {
+        ui.add_space((ui.available_height() * 0.22).max(16.0));
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(title).font(semibold(17.0)).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new(body).color(MUTED));
+        });
+    }
+
+    /// Shared by the Web API views. Returns true when logged in.
+    fn require_login(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Some(e) = self.web_error.clone() {
+            self.notice(ui, &Notice { alert: true, text: e, link: None });
+            ui.add_space(8.0);
+        }
+        match &self.account {
+            Account::LoggedIn { .. } => return true,
+            Account::NotConfigured => self.empty(
+                ui,
+                "Add your Spotify Client ID",
+                "Put it in config.toml under [spotify] client_id, then restart NoWave.",
+            ),
+            Account::LoggingIn => {
+                self.empty(ui, "Finish logging in", "Approve NoWave in the browser window that just opened.");
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.spinner();
+                });
             }
             Account::LoggedOut => {
-                if ui.button("Log in to Spotify").clicked() {
-                    self.web_error = None;
-                    let _ = self.web.send(WebCmd::Login);
+                self.empty(ui, "Log in to search and see your library", "Spotify's login page opens in your browser.");
+                let mut clicked = false;
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    clicked = pill(ui, "Log in to Spotify", true).clicked();
+                });
+                if clicked {
+                    self.login();
                 }
-                ui.label(RichText::new("Opens your browser.").weak());
             }
-            Account::LoggingIn => {
-                ui.spinner();
-                ui.label("Finish logging in in your browser…");
+        }
+        false
+    }
+
+    fn queue(&self, ui: &mut egui::Ui) {
+        if !self.ready() {
+            self.empty(
+                ui,
+                "Your queue appears here",
+                &format!("Once Soloist is ready, play something on {} to see what's next.", self.device_name),
+            );
+            return;
+        }
+        let queue = &self.player.queue;
+        if queue.is_empty() {
+            self.empty(ui, "Nothing queued", "Play an album or playlist, or add songs to the queue in Spotify.");
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let mut section = None;
+            for (i, item) in queue.iter().enumerate() {
+                if section != Some(item.source) {
+                    section = Some(item.source);
+                    let title = match item.source {
+                        Source::Queue => "Next in queue",
+                        Source::Autoplay => "Autoplay",
+                        Source::Context | Source::Unknown => "Next up",
+                    };
+                    self.section(ui, title);
+                }
+                let t = &item.track;
+                self.row(
+                    ui,
+                    Row { number: Some(i + 1), title: &t.title, subtitle: &t.artists, explicit: t.explicit, duration_ms: Some(t.duration_ms) },
+                    false,
+                );
             }
-            Account::LoggedIn { name, .. } => {
-                ui.label(format!("Logged in as {name}"));
-                if ui.small_button("Log out").clicked() {
-                    let _ = self.web.send(WebCmd::Logout);
+        });
+    }
+
+    fn search(&mut self, ui: &mut egui::Ui) {
+        if !self.require_login(ui) {
+            return;
+        }
+        let id = ui.make_persistent_id("search-box");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let mut submit = false;
+        Frame::new()
+            .fill(RAISED)
+            .stroke(Stroke::new(1.0, if focused { TEXT } else { RAISED }))
+            .corner_radius(20)
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.icon(Icon::Search, 15.0).color(MUTED));
+                    let w = ui.available_width() - if self.searching { 28.0 } else { 0.0 };
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .id(id)
+                            .frame(Frame::new())
+                            .hint_text(RichText::new("Search songs, albums, artists and playlists").color(MUTED))
+                            .text_color(TEXT)
+                            .desired_width(w),
+                    );
+                    submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if self.searching {
+                        ui.spinner();
+                    }
+                });
+            });
+        let query = self.query.trim().to_owned();
+        if submit && !query.is_empty() && !self.searching {
+            self.searching = true;
+            self.web_error = None;
+            let _ = self.web.send(WebCmd::Search(query));
+        }
+
+        let Some((q, results)) = &self.results else {
+            self.empty(ui, "Find something to play", "Type a search and press Enter. Results play on this device.");
+            return;
+        };
+        let can_play = self.ready();
+        let mut play = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if [&results.tracks, &results.albums, &results.artists, &results.playlists].iter().all(|v| v.is_empty()) {
+                self.empty(ui, &format!("No results for \u{201C}{q}\u{201D}"), "Check the spelling, or try fewer words.");
+            }
+            for (title, items, numbered) in [
+                ("Songs", &results.tracks, true),
+                ("Albums", &results.albums, false),
+                ("Artists", &results.artists, false),
+                ("Playlists", &results.playlists, false),
+            ] {
+                if items.is_empty() {
+                    continue;
+                }
+                self.section(ui, title);
+                for (i, item) in items.iter().enumerate() {
+                    if self.row(ui, item_row(item, numbered.then_some(i + 1)), can_play) {
+                        play = Some(item.uri.clone());
+                    }
                 }
             }
         });
-        if let Some(e) = &self.web_error {
-            ui.colored_label(RED, e);
+        if let Some(uri) = play {
+            self.play(uri);
         }
-        matches!(self.account, Account::LoggedIn { .. })
     }
 
     fn playlists_tab(&mut self, ui: &mut egui::Ui) {
-        if !self.account_row(ui) {
+        if !self.require_login(ui) {
             return;
         }
         if self.playlists.is_none() && !self.loading_playlists && self.web_error.is_none() {
             self.loading_playlists = true;
             let _ = self.web.send(WebCmd::LoadPlaylists);
         }
-        ui.horizontal(|ui| {
-            match &self.playlists {
-                Some(p) => ui.label(RichText::new(format!("{} playlists", p.len())).weak()),
-                None if self.loading_playlists => ui.label(RichText::new("Loading your playlists…").weak()),
-                None => ui.label(RichText::new("Playlists not loaded.").weak()),
-            };
-            if self.loading_playlists {
-                ui.spinner();
-            } else if ui.small_button("Refresh").clicked() {
-                self.web_error = None;
-                self.loading_playlists = true;
-                let _ = self.web.send(WebCmd::LoadPlaylists);
-            }
-        });
+        let summary = match &self.playlists {
+            Some(p) if p.len() == 1 => "1 playlist".to_owned(),
+            Some(p) => format!("{} playlists", p.len()),
+            None => String::new(),
+        };
+        if self.list_header(ui, None, "Your playlists", &summary, self.loading_playlists).0 {
+            self.web_error = None;
+            self.loading_playlists = true;
+            let _ = self.web.send(WebCmd::LoadPlaylists);
+        }
         let Some(items) = &self.playlists else { return };
+        if items.is_empty() {
+            self.empty(ui, "No playlists yet", "Playlists you make or save in Spotify show up here.");
+            return;
+        }
         let can_play = self.ready();
         let mut play = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for item in items {
-                if self.result_row(ui, item, can_play) {
+                if self.row(ui, item_row(item, None), can_play) {
                     play = Some(item.uri.clone());
                 }
             }
@@ -634,7 +1073,7 @@ impl App {
     }
 
     fn liked_tab(&mut self, ui: &mut egui::Ui) {
-        if !self.account_row(ui) {
+        if !self.require_login(ui) {
             return;
         }
         if self.liked_total.is_none() && !self.loading_liked && self.web_error.is_none() {
@@ -642,38 +1081,42 @@ impl App {
             let _ = self.web.send(WebCmd::LoadLiked(0));
         }
         let can_play = self.ready();
-        let user_id = match &self.account {
-            Account::LoggedIn { id, .. } => id.clone(),
-            _ => String::new(),
+        let collection = match &self.account {
+            Account::LoggedIn { id, .. } if !id.is_empty() => Some(format!("spotify:user:{id}:collection")),
+            _ => None,
+        };
+        let summary = match self.liked_total {
+            Some(1) => "1 song".to_owned(),
+            Some(n) => format!("{n} songs"),
+            None => String::new(),
         };
         let mut play = None;
-        ui.horizontal(|ui| {
-            if ui.add_enabled(can_play && !user_id.is_empty(), egui::Button::new("Play Liked Songs")).clicked() {
-                play = Some(format!("spotify:user:{user_id}:collection"));
-            }
-            match self.liked_total {
-                Some(total) => ui.label(RichText::new(format!("{total} songs")).weak()),
-                None if self.loading_liked => ui.label(RichText::new("Loading Liked Songs…").weak()),
-                None => ui.label(RichText::new("Liked Songs not loaded.").weak()),
-            };
-            if self.loading_liked {
-                ui.spinner();
-            } else if ui.small_button("Refresh").clicked() {
-                self.web_error = None;
-                self.loading_liked = true;
-                let _ = self.web.send(WebCmd::LoadLiked(0));
-            }
-        });
+        let (refresh, all) =
+            self.list_header(ui, collection.as_ref().map(|_| can_play), "Liked Songs", &summary, self.loading_liked);
+        if refresh {
+            self.web_error = None;
+            self.loading_liked = true;
+            let _ = self.web.send(WebCmd::LoadLiked(0));
+        }
+        if all {
+            play = collection;
+        }
+        if self.liked_total == Some(0) {
+            self.empty(ui, "No liked songs yet", "Songs you like in Spotify show up here.");
+        }
         let mut more = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for item in &self.liked {
-                if self.result_row(ui, item, can_play) {
+            for (i, item) in self.liked.iter().enumerate() {
+                if self.row(ui, item_row(item, Some(i + 1)), can_play) {
                     play = Some(item.uri.clone());
                 }
             }
             if self.liked_total.is_some_and(|t| self.liked_next < t) {
-                ui.add_space(4.0);
-                more = ui.add_enabled(!self.loading_liked, egui::Button::new("Load more")).clicked();
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    more = ui.add_enabled_ui(!self.loading_liked, |ui| pill(ui, "Load more", false)).inner.clicked();
+                });
+                ui.add_space(12.0);
             }
         });
         if more {
@@ -685,144 +1128,159 @@ impl App {
         }
     }
 
+    /// Title, count and a refresh button, with an optional play-all disc (`Some(enabled)`).
+    /// Returns (refresh clicked, play-all clicked).
+    fn list_header(&self, ui: &mut egui::Ui, play_all: Option<bool>, title: &str, summary: &str, loading: bool) -> (bool, bool) {
+        let mut refresh = false;
+        let mut all = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            if let Some(enabled) = play_all {
+                let tip = if enabled { "Play all" } else { "Soloist isn't ready" };
+                all = self.round_button(ui, Icon::Play, 40.0, enabled, tip).clicked();
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new(title).font(semibold(18.0)).color(TEXT));
+                ui.label(RichText::new(if loading && summary.is_empty() { "Loading…" } else { summary }).small().color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if loading {
+                    ui.spinner();
+                } else {
+                    refresh = self.icon_button(ui, Icon::Refresh, 14.0, true, "Refresh").clicked();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        (refresh, all)
+    }
+
     fn play(&mut self, uri: String) {
         self.soloist_error = None;
         self.control(Control::PlayUri(uri));
     }
-
-    fn search(&mut self, ui: &mut egui::Ui) {
-        if !self.account_row(ui) {
-            return;
-        }
-
-        ui.add_space(4.0);
-        let mut submit = false;
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 80.0).max(120.0);
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search tracks, albums, artists and playlists")
-                    .desired_width(w),
-            );
-            submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            submit |= ui.add_enabled(!self.searching, egui::Button::new("Search")).clicked();
-            if self.searching {
-                ui.spinner();
-            }
-        });
-        let query = self.query.trim().to_owned();
-        if submit && !query.is_empty() && !self.searching {
-            self.searching = true;
-            let _ = self.web.send(WebCmd::Search(query));
-        }
-
-        let Some((q, results)) = &self.results else { return };
-        let can_play = self.ready();
-        let mut play = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if [&results.tracks, &results.albums, &results.artists, &results.playlists].iter().all(|v| v.is_empty()) {
-                ui.label(RichText::new(format!("No results for \"{q}\".")).weak());
-            }
-            for (title, items) in [
-                ("Tracks", &results.tracks),
-                ("Albums", &results.albums),
-                ("Artists", &results.artists),
-                ("Playlists", &results.playlists),
-            ] {
-                if items.is_empty() {
-                    continue;
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(title).strong());
-                for item in items {
-                    if self.result_row(ui, item, can_play) {
-                        play = Some(item.uri.clone());
-                    }
-                }
-            }
-        });
-        if let Some(uri) = play {
-            self.play(uri);
-        }
-    }
-
-    /// Returns true when its play button was clicked.
-    fn result_row(&self, ui: &mut egui::Ui, item: &Item, can_play: bool) -> bool {
-        let mut clicked = false;
-        ui.horizontal(|ui| {
-            let tip = if can_play { "Play on this device" } else { "Soloist isn't ready" };
-            clicked = ui.add_enabled(can_play, egui::Button::new(self.icon(Icon::Play, 12.0)).small())
-                .on_hover_text(tip)
-                .on_disabled_hover_text(tip)
-                .clicked();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(ms) = item.duration_ms {
-                    ui.label(RichText::new(fmt_time(ms)).weak().monospace());
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if item.explicit {
-                        ui.label(RichText::new(" E ").small().strong().background_color(GREY).color(Color32::BLACK))
-                            .on_hover_text("Explicit");
-                    }
-                    let text = if item.detail.is_empty() {
-                        RichText::new(&item.name)
-                    } else {
-                        RichText::new(format!("{}  ·  {}", item.name, item.detail))
-                    };
-                    ui.add(egui::Label::new(text).truncate());
-                });
-            });
-        });
-        clicked
-    }
-
-    fn queue(&self, ui: &mut egui::Ui) {
-        let queue = &self.player.queue;
-        if !queue.is_empty() {
-            ui.label(RichText::new(format!("{} upcoming", queue.len())).weak());
-        }
-        if queue.is_empty() {
-            ui.label(RichText::new("The queue is empty.").weak());
-            return;
-        }
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let mut section = None;
-            for (i, item) in queue.iter().enumerate() {
-                if section != Some(item.source) {
-                    section = Some(item.source);
-                    ui.add_space(6.0);
-                    let title = match item.source {
-                        Source::Queue => "Next in queue",
-                        Source::Autoplay => "Autoplay",
-                        Source::Context | Source::Unknown => "Next up",
-                    };
-                    ui.label(RichText::new(title).strong());
-                }
-                queue_row(ui, i + 1, &item.track);
-            }
-        });
-    }
 }
 
-fn queue_row(ui: &mut egui::Ui, n: usize, t: &Track) {
+fn item_row(item: &Item, number: Option<usize>) -> Row<'_> {
+    Row { number, title: &item.name, subtitle: &item.detail, explicit: item.explicit, duration_ms: item.duration_ms }
+}
+
+/// A pill tab: white with black text when selected, dark grey otherwise.
+fn chip(ui: &mut egui::Ui, selected: bool, text: &str) -> Response {
+    let fg = if selected { BG } else { TEXT };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.0), fg);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 30.0), Sense::click());
+    let fill = if selected {
+        TEXT
+    } else if resp.hovered() {
+        HOVER
+    } else {
+        RAISED
+    };
+    ui.painter().rect_filled(rect, 15, fill);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 17, Stroke::new(1.5, TEXT), egui::StrokeKind::Outside);
+    }
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::Tab, true, selected, text));
+    resp
+}
+
+/// Primary: white with black text. Secondary: outlined.
+fn pill(ui: &mut egui::Ui, text: &str, primary: bool) -> Response {
+    let (fill, fg, stroke) =
+        if primary { (TEXT, BG, Stroke::NONE) } else { (Color32::TRANSPARENT, TEXT, Stroke::new(1.0, OUTLINE)) };
+    ui.add(
+        egui::Button::new(RichText::new(text).font(semibold(13.5)).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(18)
+            .min_size(vec2(0.0, 36.0)),
+    )
+}
+
+fn status_mark(ui: &mut egui::Ui, mark: Mark, text: &str) -> Response {
     ui.horizontal(|ui| {
-        ui.add_sized([28.0, 18.0], egui::Label::new(RichText::new(n.to_string()).weak().monospace()));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(fmt_time(t.duration_ms)).weak().monospace());
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                if t.explicit {
-                    ui.label(RichText::new(" E ").small().strong().background_color(GREY).color(Color32::BLACK))
-                        .on_hover_text("Explicit");
-                }
-                let text = if t.artists.is_empty() {
-                    RichText::new(&t.title)
-                } else {
-                    RichText::new(format!("{}  ·  {}", t.title, t.artists))
-                };
-                ui.add(egui::Label::new(text).truncate());
-            });
-        });
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // Called inside a right-to-left row, so the label goes first to end up right of the dot.
+        let color = if mark == Mark::Waiting { MUTED } else { TEXT };
+        ui.label(RichText::new(text).small().color(color));
+        let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        let c = rect.center();
+        match mark {
+            Mark::Ready => {
+                ui.painter().circle_filled(c, 4.0, TEXT);
+            }
+            Mark::Attention => {
+                ui.painter().circle_stroke(c, 3.5, Stroke::new(1.5, TEXT));
+            }
+            Mark::Waiting => {
+                ui.painter().circle_stroke(c, 3.5, Stroke::new(1.5, MUTED));
+            }
+            Mark::Alert => {
+                ui.painter().circle_filled(c, 5.0, TEXT);
+                ui.painter().text(c, Align2::CENTER_CENTER, "!", semibold(9.0), BG);
+            }
+        }
+    })
+    .response
+    .interact(Sense::hover())
+}
+
+fn explicit_badge(ui: &mut egui::Ui) {
+    ui.label(RichText::new(" E ").font(semibold(9.5)).background_color(MUTED).color(BG)).on_hover_text("Explicit");
+}
+
+fn time_label(ui: &mut egui::Ui, text: String, width: f32, align: Align) {
+    ui.allocate_ui_with_layout(vec2(width, 16.0), Layout::top_down(align), |ui| {
+        ui.label(RichText::new(text).font(FontId::proportional(11.5)).color(MUTED));
     });
+}
+
+/// A thin bar for seeking and volume: white fill on a grey rail, with a handle while hovered.
+/// Returns the value the pointer or arrow keys set, if any.
+fn scrub(ui: &mut egui::Ui, value: f64, max: f64, width: f32, enabled: bool, label: &str) -> (Response, Option<f64>) {
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 16.0), sense);
+    let rail = Rect::from_center_size(rect.center(), vec2(width - 12.0, 4.0));
+    let mut out = None;
+    if enabled {
+        if resp.is_pointer_button_down_on()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            out = Some(((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0) as f64 * max);
+        }
+        if resp.has_focus() {
+            let step = max / 20.0;
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    out = Some((value + step).min(max));
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    out = Some((value - step).max(0.0));
+                }
+            });
+        }
+    }
+    let frac = (out.unwrap_or(value) / max).clamp(0.0, 1.0) as f32;
+    let painter = ui.painter();
+    let color = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
+    painter.rect_filled(rail, 2, color(RAIL));
+    let filled = Rect::from_min_max(rail.min, pos2(rail.left() + rail.width() * frac, rail.max.y));
+    painter.rect_filled(filled, 2, color(TEXT));
+    if enabled && (resp.hovered() || resp.dragged() || resp.has_focus()) {
+        painter.circle_filled(pos2(filled.right(), rail.center().y), 6.0, TEXT);
+    }
+    resp.widget_info(|| WidgetInfo::slider(enabled, value, label));
+    (resp, out)
+}
+
+/// One line of text, cut with an ellipsis at `width`.
+fn one_line(painter: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width);
+    painter.layout_job(job)
 }
 
 fn now_ms() -> f64 {
@@ -849,37 +1307,29 @@ impl eframe::App for App {
             self.apply(event, &ctx);
         }
 
-        let ready = self.socket && self.logged_in == Some(true);
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.header(ui);
-            ui.add_space(4.0);
-        });
-        if ready {
-            egui::Panel::bottom("now-playing").resizable(false).show(ui, |ui| {
-                ui.add_space(8.0);
-                self.now_playing(ui);
-                ui.add_space(4.0);
-            });
-        }
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Queue, "Queue");
-                ui.selectable_value(&mut self.tab, Tab::Search, "Search");
-                ui.selectable_value(&mut self.tab, Tab::Playlists, "Playlists");
-                ui.selectable_value(&mut self.tab, Tab::Liked, "Liked Songs");
-            });
-            ui.separator();
-            match self.tab {
-                Tab::Queue if ready => self.queue(ui),
-                Tab::Queue => {
-                    ui.label(RichText::new("The queue appears once Soloist is ready.").weak());
-                }
+        egui::Panel::top("header")
+            .frame(Frame::new().fill(BG).inner_margin(Margin { left: 16, right: 12, top: 10, bottom: 10 }))
+            .show_separator_line(false)
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("now-playing")
+            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 12)))
+            .show_separator_line(false)
+            .resizable(false)
+            .show(ui, |ui| self.now_playing(ui));
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .outer_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 }),
+            )
+            .show(ui, |ui| match self.tab {
+                Tab::Queue => self.queue(ui),
                 Tab::Search => self.search(ui),
                 Tab::Playlists => self.playlists_tab(ui),
                 Tab::Liked => self.liked_tab(ui),
-            }
-        });
+            });
     }
 }
 
@@ -890,11 +1340,19 @@ mod tests {
     #[test]
     fn fallback_fonts_by_script() {
         assert_eq!(fallback_font('a'), None);
-        assert_eq!(fallback_font('ж'), None); // Cyrillic is in egui's own font
+        assert_eq!(fallback_font('ж'), None); // Cyrillic is in the text fonts
         assert_eq!(fallback_font('അ').map(|f| f.0), Some("Nirmala.ttc"));
         assert_eq!(fallback_font('ह').map(|f| f.0), Some("Nirmala.ttc"));
         assert_eq!(fallback_font('한').map(|f| f.0), Some("malgun.ttf"));
         assert_eq!(fallback_font('日').map(|f| f.0), Some("YuGothR.ttc"));
         assert_eq!(fallback_font('ا').map(|f| f.0), Some("segoeui.ttf"));
+        assert_eq!(fallback_font('🔥').map(|f| f.0), Some("seguiemj.ttf"));
+    }
+
+    #[test]
+    fn time_format() {
+        assert_eq!(fmt_time(0.0), "0:00");
+        assert_eq!(fmt_time(61_500.0), "1:01");
+        assert_eq!(fmt_time(3_600_000.0), "60:00");
     }
 }

@@ -15,7 +15,8 @@ const IMAGE_CACHE_CAP: u64 = 100 * 1024 * 1024;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt().with_target(false).init();
-    if tray::activate_existing() {
+    // Debug builds may run beside an installed copy.
+    if !cfg!(debug_assertions) && tray::activate_existing() {
         return Ok(());
     }
 
@@ -43,6 +44,7 @@ fn main() -> eframe::Result {
             let _ = cmd.send(Cmd::Start);
             tray::spawn(cmd.clone());
             let fonts = ui::Fonts::new(&cc.egui_ctx);
+            ui::install_style(&cc.egui_ctx);
             let app = ui::App::new(rx, cmd.clone(), web, &cfg, config_warning, fonts);
             *supervisor.borrow_mut() = Some((cmd, handle));
             Ok(Box::new(app))
