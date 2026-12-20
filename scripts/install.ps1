@@ -1,5 +1,6 @@
 # Installs NoWave for the current user: copies it to %LOCALAPPDATA%\Programs\NoWave and adds
-# Start menu and desktop shortcuts. Run it from the folder that holds nowave.exe.
+# Start menu and desktop shortcuts. Run it from a release zip, or from the repo after
+# 'cargo build --release'.
 #   .\install.ps1              install or update
 #   .\install.ps1 -Uninstall   remove the app and its shortcuts (settings and caches are kept)
 param(
@@ -23,7 +24,16 @@ if ($Uninstall) {
     return
 }
 
+# From a release zip the files sit beside this script; from the repo, use the release build.
 $source = $PSScriptRoot
+if (-not (Test-Path (Join-Path $source 'nowave.exe'))) {
+    $repo = Split-Path $PSScriptRoot -Parent
+    $built = Join-Path $repo 'target\release\nowave.exe'
+    if (-not (Test-Path $built)) { throw "nowave.exe not found. Run 'cargo build --release' in $repo first." }
+    New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'nowave-install') | Out-Null
+    $source = Join-Path $env:TEMP 'nowave-install'
+    Copy-Item $built, (Join-Path $repo 'config.example.toml') $source -Force
+}
 New-Item -ItemType Directory -Force $Destination | Out-Null
 Copy-Item (Join-Path $source 'nowave.exe'), (Join-Path $source 'config.example.toml') $Destination -Force
 $config = Join-Path $Destination 'config.toml'
