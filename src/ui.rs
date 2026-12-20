@@ -1906,6 +1906,10 @@ mod tests {
         // Malayalam, Korean, Japanese, an emoji, a control-knobs emoji with its selector, a script S.
         f.cover(&ctx, "Kiliye \u{0D05} \u{D55C} \u{65E5}\u{3042} \u{1F525} \u{1F39B}\u{FE0F} \u{1D4E2}");
         for c in ['\u{0D05}', '\u{D55C}', '\u{65E5}', '\u{3042}', '\u{1F525}', '\u{1F39B}', '\u{1D4E2}'] {
+            // Build machines may lack some fonts; only characters some installed font has must be covered.
+            if !FALLBACKS.iter().any(|(file, i)| f.has_glyph(file, *i, c)) {
+                continue;
+            }
             let loaded = f.loaded.clone();
             assert!(loaded.into_iter().any(|l| f.has_glyph(l, index_of(l), c)), "{c:?} not covered by {:?}", f.loaded);
         }

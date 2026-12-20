@@ -1,0 +1,48 @@
+# Builds NoWave when a release is published on GitHub and attaches the zip to that release.
+name: Release build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = if ($env:TAG) { $env:TAG.TrimStart('v') } else { 'dev' }
+          $stage = "dist/NoWave-$version-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/nowave.exe, config.example.toml, README.md, scripts/install.ps1 $stage
+          Compress-Archive "$stage/*" "$stage.zip"
+          "ZIP=$stage.zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload $env:TAG $env:ZIP --clobber
+      - name: Keep the build
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoWave-windows-x64
+          path: ${{ env.ZIP }}
