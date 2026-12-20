@@ -23,14 +23,19 @@
   <tr>
     <td><img src="docs/screenshots/queue.png" alt="The Queue view"></td>
     <td><img src="docs/screenshots/search.png" alt="Search results for an artist"></td>
-    <td><img src="docs/screenshots/playlists.png" alt="Your playlists"></td>
+    <td><img src="docs/screenshots/playlist.png" alt="A playlist's songs"></td>
   </tr>
   <tr>
     <td align="center">Queue</td>
     <td align="center">Search</td>
-    <td align="center">Playlists</td>
+    <td align="center">Playlist</td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/screenshots/mini.png" width="462" alt="The mini player"><br>
+  <sub>Mini player</sub>
+</p>
 
 > NoWave is a personal, non-commercial project. It is not affiliated with, endorsed by or
 > sponsored by Spotify. Spotify is a trademark of Spotify AB. The Spotify logo appears in the
