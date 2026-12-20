@@ -221,9 +221,11 @@ impl Track {
 }
 
 /// Playback controls the UI can send.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Control {
     Play,
+    /// Play a track, album, playlist, artist or episode URI on this device.
+    PlayUri(String),
     Pause,
     Next,
     Previous,
@@ -248,6 +250,7 @@ impl Control {
         let none = Value::Null;
         match self {
             Control::Play => vec![cmd("play", none)],
+            Control::PlayUri(uri) => vec![cmd("play", json!({ "uri": uri }))],
             Control::Pause => vec![cmd("pause", none)],
             Control::Next => vec![cmd("skip_next", none)],
             Control::Previous => vec![cmd("skip_prev", none)],
@@ -329,5 +332,9 @@ mod tests {
         assert_eq!(m[0], json!({"type":"command","command":"set_repeat_context","enabled":false}));
         assert_eq!(m[1], json!({"type":"command","command":"set_repeat_track","enabled":true}));
         assert_eq!(Control::Seek(30000).messages()[0]["position_ms"], 30000);
+        assert_eq!(
+            Control::PlayUri("spotify:album:x".into()).messages()[0],
+            json!({"type":"command","command":"play","uri":"spotify:album:x"})
+        );
     }
 }

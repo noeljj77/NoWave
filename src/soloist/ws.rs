@@ -14,6 +14,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 const BROADCAST_QUEUE_CAP: usize = 10;
 /// How many upcoming entries NoWave asks for with get_queue.
 const QUEUE_LIMIT: u32 = 50;
+/// Right after a session restore Soloist may report the current track before its metadata
+/// has loaded, and sends no event when it arrives; re-ask a few times.
+const METADATA_RETRY: Duration = Duration::from_secs(1);
+const METADATA_RETRIES: u32 = 5;
 
 pub async fn run(
     data_dir: std::path::PathBuf,
@@ -32,13 +36,28 @@ pub async fn run(
                     delay = min;
                     art.last = None; // the UI dropped its art when the socket closed
                     let mut queue_pending = false;
+                    let mut metadata_retries = 0;
+                    let mut refetch: Option<tokio::time::Instant> = None;
                     notify.send(Event::Socket(true));
                     loop {
                         tokio::select! {
+                            _ = sleep_until(refetch) => {
+                                refetch = None;
+                                let _ = send(&mut socket, Control::GetState).await;
+                            }
                             msg = socket.next() => match msg {
                                 Some(Ok(Message::Text(text))) => {
-                                    for c in handle(text.as_str(), &notify, &mut art, &mut queue_pending) {
+                                    let out = handle(text.as_str(), &notify, &mut art, &mut queue_pending);
+                                    for c in out.send {
                                         let _ = send(&mut socket, c).await;
+                                    }
+                                    match out.metadata {
+                                        Some(false) if metadata_retries < METADATA_RETRIES && refetch.is_none() => {
+                                            metadata_retries += 1;
+                                            refetch = Some(tokio::time::Instant::now() + METADATA_RETRY);
+                                        }
+                                        Some(true) => metadata_retries = 0,
+                                        _ => {}
                                     }
                                 }
                                 Some(Ok(_)) => {}
@@ -67,6 +86,21 @@ pub async fn run(
     }
 }
 
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[derive(Default)]
+struct Outcome {
+    /// Requests to send back to Soloist.
+    send: Vec<Control>,
+    /// Some(false) when the current track arrived without its metadata.
+    metadata: Option<bool>,
+}
+
 async fn send<S>(socket: &mut S, control: Control) -> Result<(), String>
 where
     S: SinkExt<Message> + Unpin,
@@ -80,7 +114,9 @@ where
 
 /// Forwards one message to the UI and returns any requests to send back.
 /// `queue_pending` is set while a get_queue reply (also a queue_changed) is outstanding.
-fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut bool) -> Vec<Control> {
+fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut bool) -> Outcome {
+    let mut out = Outcome::default();
+    let has_metadata = |t: &Option<Track>| t.as_ref().map(|t| !t.title.is_empty());
     let player = |e| n.send(Event::Player(e));
     match serde_json::from_str::<Incoming>(text) {
         Ok(Incoming::AuthState { logged_in }) => {
@@ -88,12 +124,13 @@ fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut boo
             n.send(Event::Auth { logged_in });
             if logged_in {
                 *queue_pending = true;
-                return vec![Control::GetState, Control::GetQueue(QUEUE_LIMIT)];
+                out.send = vec![Control::GetState, Control::GetQueue(QUEUE_LIMIT)];
             }
         }
         Ok(Incoming::PlaybackState(s)) => {
             let track = s.item.as_ref().and_then(Track::from_entity);
             art.want(track.as_ref());
+            out.metadata = has_metadata(&track);
             player(PlayerEvent::Snapshot {
                 status: s.status,
                 track,
@@ -106,6 +143,7 @@ fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut boo
         Ok(Incoming::TrackChanged { item }) => {
             let track = item.as_ref().and_then(Track::from_entity);
             art.want(track.as_ref());
+            out.metadata = has_metadata(&track);
             player(PlayerEvent::Track(track));
         }
         Ok(Incoming::PlaybackChanged { status }) => player(PlayerEvent::Status(status)),
@@ -117,15 +155,19 @@ fn handle(text: &str, n: &Notifier, art: &mut ArtLoader, queue_pending: &mut boo
             if !is_reply && upcoming.len() >= BROADCAST_QUEUE_CAP {
                 // Truncated broadcast: fetch the longer list instead of showing a cut-off one.
                 *queue_pending = true;
-                return vec![Control::GetQueue(QUEUE_LIMIT)];
+                out.send = vec![Control::GetQueue(QUEUE_LIMIT)];
+                return out;
             }
             player(PlayerEvent::Queue(upcoming.iter().filter_map(QueueItem::from_entry).collect()));
         }
-        Ok(Incoming::Error { message }) => tracing::warn!(%message, "Soloist error"),
+        Ok(Incoming::Error { message }) => {
+            tracing::warn!(%message, "Soloist error");
+            n.send(Event::SoloistError(message));
+        }
         Ok(Incoming::Other) => {}
         Err(e) => tracing::debug!(%e, "unparsed Soloist message"),
     }
-    Vec::new()
+    out
 }
 
 struct ArtLoader {

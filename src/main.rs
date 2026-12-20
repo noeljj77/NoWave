@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auth;
 mod cache;
 mod config;
 mod soloist;
 mod ui;
+mod webapi;
 
 use soloist::{Cmd, Notifier};
 use std::cell::RefCell;
@@ -30,11 +32,12 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let (tx, rx) = std::sync::mpsc::channel();
             let notify = Notifier { tx, ctx: cc.egui_ctx.clone() };
+            let web = webapi::spawn(cfg.spotify.client_id(), notify.clone());
             let images = cache::ImageCache::new(cfg.cache.image_dir.clone(), IMAGE_CACHE_CAP);
             let (cmd, handle) = soloist::spawn(cfg.soloist.clone(), images, notify);
             let _ = cmd.send(Cmd::Start);
-            let icons = ui::install_icon_font(&cc.egui_ctx);
-            let app = ui::App::new(rx, cmd.clone(), &cfg, config_warning, icons);
+            let fonts = ui::Fonts::new(&cc.egui_ctx);
+            let app = ui::App::new(rx, cmd.clone(), web, &cfg, config_warning, fonts);
             *supervisor.borrow_mut() = Some((cmd, handle));
             Ok(Box::new(app))
         }),

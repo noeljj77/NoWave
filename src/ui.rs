@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::soloist::model::{Control, Options, Position, QueueItem, Repeat, Source, Status, Track};
 use crate::soloist::{Cmd, Event, PlayerEvent, Proc};
+use crate::webapi::{Account, Item, SearchResults, WebCmd, WebEvent};
 use egui::{Color32, FontFamily, RichText, Slider, TextureHandle, TextureOptions};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,16 +44,60 @@ impl Icon {
     }
 }
 
-/// Loads the Windows icon font into egui. Returns false if neither font file exists.
-pub fn install_icon_font(ctx: &egui::Context) -> bool {
-    let Some(bytes) = ICON_FONTS.iter().find_map(|p| std::fs::read(p).ok()) else {
-        return false;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("icons".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-    fonts.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
-    ctx.set_fonts(fonts);
-    true
+/// egui fonts plus Windows fonts loaded on demand: the media icon font at startup, and a
+/// script's font only when a title first needs it (CJK fonts are 13+ MB each).
+pub struct Fonts {
+    defs: egui::FontDefinitions,
+    loaded: Vec<&'static str>,
+    pub icons: bool,
+}
+
+impl Fonts {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let mut fonts = Fonts { defs: egui::FontDefinitions::default(), loaded: Vec::new(), icons: false };
+        if let Some(bytes) = ICON_FONTS.iter().find_map(|p| std::fs::read(p).ok()) {
+            fonts.defs.font_data.insert("icons".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.defs.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
+            fonts.icons = true;
+            ctx.set_fonts(fonts.defs.clone());
+        }
+        fonts
+    }
+
+    /// Loads fallback fonts for any script in `text` that egui's fonts lack.
+    fn cover(&mut self, ctx: &egui::Context, text: &str) {
+        let mut changed = false;
+        for (file, index) in text.chars().filter_map(fallback_font) {
+            if self.loaded.contains(&file) {
+                continue;
+            }
+            self.loaded.push(file);
+            let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) else { continue };
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index;
+            self.defs.font_data.insert(file.into(), std::sync::Arc::new(data));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                self.defs.families.entry(family).or_default().push(file.into());
+            }
+            tracing::info!(file, "loaded fallback font");
+            changed = true;
+        }
+        if changed {
+            ctx.set_fonts(self.defs.clone());
+        }
+    }
+}
+
+/// The Windows font (file, collection index) for scripts egui's built-in fonts don't cover.
+fn fallback_font(c: char) -> Option<(&'static str, u32)> {
+    match c as u32 {
+        0x0590..=0x06FF | 0x0750..=0x077F | 0xFB1D..=0xFEFF => Some(("segoeui.ttf", 0)), // Hebrew, Arabic
+        0x0900..=0x0DFF => Some(("Nirmala.ttc", 0)), // Devanagari … Sinhala (incl. Malayalam, Tamil)
+        0x0E00..=0x0E7F => Some(("LeelawUI.ttf", 0)), // Thai
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Some(("malgun.ttf", 0)), // Korean
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF => Some(("YuGothR.ttc", 0)), // CJK
+        _ => None,
+    }
 }
 
 const GREY: Color32 = Color32::from_rgb(140, 140, 150);
@@ -60,16 +105,30 @@ const AMBER: Color32 = Color32::from_rgb(232, 170, 60);
 const BLUE: Color32 = Color32::from_rgb(90, 150, 255);
 const RED: Color32 = Color32::from_rgb(235, 90, 90);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Queue,
+    Search,
+}
+
 pub struct App {
     events: Receiver<Event>,
     cmd: UnboundedSender<Cmd>,
+    web: UnboundedSender<WebCmd>,
+    account: Account,
+    tab: Tab,
+    query: String,
+    results: Option<(String, SearchResults)>,
+    searching: bool,
+    web_error: Option<String>,
+    soloist_error: Option<String>,
     device_name: String,
     config_warning: Option<String>,
     proc: Proc,
     socket: bool,
     logged_in: Option<bool>,
     player: Player,
-    icons: bool,
+    fonts: Fonts,
     logo: Option<TextureHandle>,
 }
 
@@ -102,27 +161,36 @@ impl App {
     pub fn new(
         events: Receiver<Event>,
         cmd: UnboundedSender<Cmd>,
+        web: UnboundedSender<WebCmd>,
         cfg: &Config,
         config_warning: Option<String>,
-        icons: bool,
+        fonts: Fonts,
     ) -> Self {
         Self {
             events,
             cmd,
+            web,
+            account: Account::LoggedOut,
+            tab: Tab::Queue,
+            query: String::new(),
+            results: None,
+            searching: false,
+            web_error: None,
+            soloist_error: None,
             device_name: cfg.soloist.device_name.clone(),
             config_warning,
             proc: Proc::NotRunning,
             socket: false,
             logged_in: None,
             player: Player::default(),
-            icons,
+            fonts,
             logo: None,
         }
     }
 
     fn icon(&self, icon: Icon, size: f32) -> RichText {
         let (glyph, word) = icon.glyph();
-        if self.icons {
+        if self.fonts.icons {
             RichText::new(glyph).family(FontFamily::Name("icons".into())).size(size)
         } else {
             RichText::new(word)
@@ -154,7 +222,37 @@ impl App {
                 }
             }
             Event::Auth { logged_in } => self.logged_in = Some(logged_in),
-            Event::Player(e) => self.apply_player(e, ctx),
+            Event::Player(e) => {
+                match &e {
+                    PlayerEvent::Track(Some(t)) | PlayerEvent::Snapshot { track: Some(t), .. } => {
+                        self.fonts.cover(ctx, &format!("{} {} {}", t.title, t.artists, t.album));
+                    }
+                    PlayerEvent::Queue(q) => {
+                        for i in q {
+                            self.fonts.cover(ctx, &format!("{} {}", i.track.title, i.track.artists));
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(e, PlayerEvent::Track(_) | PlayerEvent::Snapshot { .. }) {
+                    self.soloist_error = None; // playback moved on; the last error is stale
+                }
+                self.apply_player(e, ctx)
+            }
+            Event::SoloistError(m) => self.soloist_error = Some(m),
+            Event::Web(WebEvent::Account(a)) => self.account = a,
+            Event::Web(WebEvent::Results { query, results }) => {
+                for i in [&results.tracks, &results.albums, &results.artists, &results.playlists].into_iter().flatten() {
+                    self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
+                }
+                self.searching = false;
+                self.web_error = None;
+                self.results = Some((query, results));
+            }
+            Event::Web(WebEvent::Error(m)) => {
+                self.searching = false;
+                self.web_error = Some(m);
+            }
         }
     }
 
@@ -252,6 +350,9 @@ impl App {
         }
         if let Some(w) = &self.config_warning {
             ui.colored_label(AMBER, w);
+        }
+        if let Some(e) = &self.soloist_error {
+            ui.colored_label(AMBER, format!("Soloist: {e}"));
         }
     }
 
@@ -409,14 +510,128 @@ impl App {
 }
 
 impl App {
-    fn queue(&self, ui: &mut egui::Ui) {
-        let queue = &self.player.queue;
-        ui.horizontal(|ui| {
-            ui.heading("Queue");
-            if !queue.is_empty() {
-                ui.label(RichText::new(format!("{} upcoming", queue.len())).weak());
+    fn ready(&self) -> bool {
+        self.socket && self.logged_in == Some(true)
+    }
+
+    fn search(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| match &self.account {
+            Account::NotConfigured => {
+                ui.colored_label(AMBER, "Add your Client ID to config.toml ([spotify] client_id) and restart NoWave to search.");
+            }
+            Account::LoggedOut => {
+                if ui.button("Log in to Spotify").clicked() {
+                    self.web_error = None;
+                    let _ = self.web.send(WebCmd::Login);
+                }
+                ui.label(RichText::new("Opens your browser.").weak());
+            }
+            Account::LoggingIn => {
+                ui.spinner();
+                ui.label("Finish logging in in your browser…");
+            }
+            Account::LoggedIn(name) => {
+                ui.label(format!("Logged in as {name}"));
+                if ui.small_button("Log out").clicked() {
+                    self.results = None;
+                    let _ = self.web.send(WebCmd::Logout);
+                }
             }
         });
+        if let Some(e) = &self.web_error {
+            ui.colored_label(RED, e);
+        }
+        if !matches!(self.account, Account::LoggedIn(_)) {
+            return;
+        }
+
+        ui.add_space(4.0);
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 80.0).max(120.0);
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Search tracks, albums, artists and playlists")
+                    .desired_width(w),
+            );
+            submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            submit |= ui.add_enabled(!self.searching, egui::Button::new("Search")).clicked();
+            if self.searching {
+                ui.spinner();
+            }
+        });
+        let query = self.query.trim().to_owned();
+        if submit && !query.is_empty() && !self.searching {
+            self.searching = true;
+            let _ = self.web.send(WebCmd::Search(query));
+        }
+
+        let Some((q, results)) = &self.results else { return };
+        let can_play = self.ready();
+        let mut play = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if [&results.tracks, &results.albums, &results.artists, &results.playlists].iter().all(|v| v.is_empty()) {
+                ui.label(RichText::new(format!("No results for \"{q}\".")).weak());
+            }
+            for (title, items) in [
+                ("Tracks", &results.tracks),
+                ("Albums", &results.albums),
+                ("Artists", &results.artists),
+                ("Playlists", &results.playlists),
+            ] {
+                if items.is_empty() {
+                    continue;
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(title).strong());
+                for item in items {
+                    if self.result_row(ui, item, can_play) {
+                        play = Some(item.uri.clone());
+                    }
+                }
+            }
+        });
+        if let Some(uri) = play {
+            self.soloist_error = None;
+            self.control(Control::PlayUri(uri));
+        }
+    }
+
+    /// Returns true when its play button was clicked.
+    fn result_row(&self, ui: &mut egui::Ui, item: &Item, can_play: bool) -> bool {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            let tip = if can_play { "Play on this device" } else { "Soloist isn't ready" };
+            clicked = ui.add_enabled(can_play, egui::Button::new(self.icon(Icon::Play, 12.0)).small())
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip)
+                .clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(ms) = item.duration_ms {
+                    ui.label(RichText::new(fmt_time(ms)).weak().monospace());
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if item.explicit {
+                        ui.label(RichText::new(" E ").small().strong().background_color(GREY).color(Color32::BLACK))
+                            .on_hover_text("Explicit");
+                    }
+                    let text = if item.detail.is_empty() {
+                        RichText::new(&item.name)
+                    } else {
+                        RichText::new(format!("{}  ·  {}", item.name, item.detail))
+                    };
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+        });
+        clicked
+    }
+
+    fn queue(&self, ui: &mut egui::Ui) {
+        let queue = &self.player.queue;
+        if !queue.is_empty() {
+            ui.label(RichText::new(format!("{} upcoming", queue.len())).weak());
+        }
         if queue.is_empty() {
             ui.label(RichText::new("The queue is empty.").weak());
             return;
@@ -491,9 +706,34 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            if ready {
-                self.queue(ui);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Queue, "Queue");
+                ui.selectable_value(&mut self.tab, Tab::Search, "Search");
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Queue if ready => self.queue(ui),
+                Tab::Queue => {
+                    ui.label(RichText::new("The queue appears once Soloist is ready.").weak());
+                }
+                Tab::Search => self.search(ui),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_fonts_by_script() {
+        assert_eq!(fallback_font('a'), None);
+        assert_eq!(fallback_font('ж'), None); // Cyrillic is in egui's own font
+        assert_eq!(fallback_font('അ').map(|f| f.0), Some("Nirmala.ttc"));
+        assert_eq!(fallback_font('ह').map(|f| f.0), Some("Nirmala.ttc"));
+        assert_eq!(fallback_font('한').map(|f| f.0), Some("malgun.ttf"));
+        assert_eq!(fallback_font('日').map(|f| f.0), Some("YuGothR.ttc"));
+        assert_eq!(fallback_font('ا').map(|f| f.0), Some("segoeui.ttf"));
     }
 }

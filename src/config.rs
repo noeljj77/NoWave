@@ -4,8 +4,23 @@ use std::path::PathBuf;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub spotify: SpotifyConfig,
     pub soloist: SoloistConfig,
     pub cache: CacheConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SpotifyConfig {
+    pub client_id: String,
+}
+
+impl SpotifyConfig {
+    /// The Client ID, unless it is missing or still the example placeholder.
+    pub fn client_id(&self) -> Option<String> {
+        let id = self.client_id.trim();
+        (!id.is_empty() && id != "your-client-id-here").then(|| id.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,5 +92,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.soloist.device_name, "Desk");
         assert_eq!(cfg.soloist.path, SoloistConfig::default().path);
+        assert_eq!(cfg.spotify.client_id().as_deref(), Some("x"));
+        assert_eq!(Config::default().spotify.client_id(), None);
     }
 }

@@ -33,6 +33,9 @@ pub enum Event {
     Socket(bool),
     Auth { logged_in: bool },
     Player(PlayerEvent),
+    /// An error Soloist reported for a command.
+    SoloistError(String),
+    Web(crate::webapi::WebEvent),
 }
 
 #[derive(Debug)]
