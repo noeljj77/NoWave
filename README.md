@@ -17,7 +17,7 @@ for playback.
 | 3 | Queue view | done |
 | 4 | Web API login and search | done |
 | 5 | Playlists and Liked Songs | done |
-| 6 | Media keys and tray icon | planned |
+| 6 | Media keys and tray icon | done |
 
 ## How it works
 
@@ -77,6 +77,13 @@ Personal-tier apps). The play button starts the result on your Soloist device.
 The **Playlists** tab lists your playlists, and the play button starts one on your Soloist device.
 The **Liked Songs** tab loads your saved tracks 50 at a time. **Play Liked Songs** plays the whole
 collection, and a song's own play button plays just that song.
+
+## Tray and media keys
+
+Closing the window hides NoWave to the notification area; music keeps playing. Click the tray
+icon to bring it back, or right-click it for Play/Pause, Next, Previous and **Quit**, which stops
+Soloist and exits. The keyboard's play/pause, next and previous keys control NoWave while it runs,
+even when hidden. Starting NoWave again while it is in the tray brings up the running window.
 
 ## Notes
 
