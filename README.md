@@ -14,7 +14,7 @@ for playback.
 |---|---|---|
 | 1 | Start/stop Soloist, status indicator | done |
 | 2 | Now-playing bar and controls | done |
-| 3 | Queue view | planned |
+| 3 | Queue view | done |
 | 4 | Web API login and search | planned |
 | 5 | Playlists and Liked Songs | planned |
 | 6 | Media keys and tray icon | planned |
@@ -34,7 +34,7 @@ for playback.
    and extract it, for example to `F:\Tools\soloist\`. Builds expire after 90 days. When that
    happens NoWave shows "Build expired", and you download a new build and replace `soloist.exe`.
 3. **API key**: store your Soloist API key in a Windows *user* environment variable named
-   `SOLOIST_API_KEY` (System Properties â†’ Environment Variables), then sign out and back in, or
+   `SOLOIST_API_KEY` (System Properties Ã¢â€ â€™ Environment Variables), then sign out and back in, or
    restart Explorer, so new programs see it. NoWave passes it to Soloist and never logs it.
 4. **Web API app**: in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard),
    create an app and add the redirect URI `http://127.0.0.1:8888/callback`. Use `127.0.0.1`, not
