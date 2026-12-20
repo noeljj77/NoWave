@@ -16,7 +16,7 @@ for playback.
 | 2 | Now-playing bar and controls | done |
 | 3 | Queue view | done |
 | 4 | Web API login and search | done |
-| 5 | Playlists and Liked Songs | planned |
+| 5 | Playlists and Liked Songs | done |
 | 6 | Media keys and tray icon | planned |
 
 ## How it works
@@ -71,6 +71,12 @@ expires or is revoked, NoWave asks you to log in again.
 
 Search covers tracks, albums, artists and playlists, with up to 10 of each (Spotify's limit for
 Personal-tier apps). The play button starts the result on your Soloist device.
+
+## Playlists and Liked Songs
+
+The **Playlists** tab lists your playlists, and the play button starts one on your Soloist device.
+The **Liked Songs** tab loads your saved tracks 50 at a time. **Play Liked Songs** plays the whole
+collection, and a song's own play button plays just that song.
 
 ## Notes
 
