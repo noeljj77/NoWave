@@ -7,6 +7,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Layout, Margin, Rect, Response,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -89,12 +90,32 @@ fn semibold(size: f32) -> FontId {
 }
 
 /// egui fonts plus Windows fonts: Segoe UI for text and the media icon font at startup, and a
-/// script's font only when a title first needs it (CJK fonts are 13+ MB each).
+/// fallback font only when a title first needs a character the loaded fonts lack
+/// (CJK fonts are 13+ MB each).
 pub struct Fonts {
     defs: egui::FontDefinitions,
+    /// The text font and the fallback files added so far, in lookup order.
     loaded: Vec<&'static str>,
+    /// Font bytes read for coverage checks, by file; None when the file is missing.
+    files: HashMap<&'static str, Option<Vec<u8>>>,
+    /// Characters already looked up.
+    seen: HashSet<char>,
     pub icons: bool,
 }
+
+/// Windows fonts tried, in order, for a character Segoe UI lacks: (file, collection index).
+const FALLBACKS: [(&str, u32); 10] = [
+    ("seguisym.ttf", 0), // symbols, arrows, dingbats, many emoji in outline
+    ("seguiemj.ttf", 0), // emoji, drawn in one colour
+    ("Nirmala.ttc", 0),  // Indic scripts, incl. Malayalam, Tamil, Devanagari
+    ("LeelawUI.ttf", 0), // Thai, Lao
+    ("YuGothR.ttc", 0),  // Japanese and CJK ideographs
+    ("malgun.ttf", 0),   // Korean
+    ("ebrima.ttf", 0),   // African scripts
+    ("seguihis.ttf", 0), // historic scripts
+    ("cambria.ttc", 1),  // Cambria Math: styled letters such as bold or script maths letters
+    ("micross.ttf", 0),  // broad last resort
+];
 
 impl Fonts {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -121,19 +142,27 @@ impl Fonts {
             defs.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
         }
         ctx.set_fonts(defs.clone());
-        Fonts { defs, loaded: Vec::new(), icons }
+        Fonts { defs, loaded: vec!["segoeui.ttf"], files: HashMap::new(), seen: HashSet::new(), icons }
     }
 
-    /// Loads fallback fonts for any script in `text` that the text fonts lack.
+    /// Loads a fallback font for any character in `text` that the loaded fonts lack.
     fn cover(&mut self, ctx: &egui::Context, text: &str) {
         let mut changed = false;
-        for (file, index) in text.chars().filter_map(fallback_font) {
-            if self.loaded.contains(&file) {
+        for c in text.chars() {
+            // Latin, Greek and Cyrillic are in Segoe UI; zero-width characters and selectors draw nothing.
+            let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}');
+            if (c as u32) < 0x0500 || invisible || !self.seen.insert(c) {
                 continue;
             }
-            self.loaded.push(file);
-            let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) else { continue };
-            let mut data = egui::FontData::from_owned(bytes);
+            let loaded = self.loaded.clone();
+            if loaded.into_iter().any(|f| self.has_glyph(f, index_of(f), c)) {
+                continue;
+            }
+            let Some(&(file, index)) = FALLBACKS.iter().find(|(f, i)| self.has_glyph(f, *i, c)) else {
+                continue;
+            };
+            let Some(Some(bytes)) = self.files.get(file) else { continue };
+            let mut data = egui::FontData::from_owned(bytes.clone());
             data.index = index;
             self.defs.font_data.insert(file.into(), Arc::new(data));
             let icons = FontFamily::Name("icons".into());
@@ -142,6 +171,7 @@ impl Fonts {
                     fonts.push(file.into());
                 }
             }
+            self.loaded.push(file);
             tracing::info!(file, "loaded fallback font");
             changed = true;
         }
@@ -149,19 +179,19 @@ impl Fonts {
             ctx.set_fonts(self.defs.clone());
         }
     }
+
+    fn has_glyph(&mut self, file: &'static str, index: u32, c: char) -> bool {
+        use skrifa::MetadataProvider;
+        let bytes = self.files.entry(file).or_insert_with(|| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok());
+        bytes
+            .as_deref()
+            .and_then(|b| skrifa::FontRef::from_index(b, index).ok())
+            .is_some_and(|f| f.charmap().map(c).is_some())
+    }
 }
 
-/// The Windows font (file, collection index) for scripts the text fonts don't cover.
-fn fallback_font(c: char) -> Option<(&'static str, u32)> {
-    match c as u32 {
-        0x0590..=0x06FF | 0x0750..=0x077F | 0xFB1D..=0xFEFF => Some(("segoeui.ttf", 0)), // Hebrew, Arabic
-        0x0900..=0x0DFF => Some(("Nirmala.ttc", 0)), // Devanagari … Sinhala (incl. Malayalam, Tamil)
-        0x0E00..=0x0E7F => Some(("LeelawUI.ttf", 0)), // Thai
-        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Some(("malgun.ttf", 0)), // Korean
-        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF => Some(("YuGothR.ttc", 0)), // CJK
-        0x2600..=0x27BF | 0x1F000..=0x1FAFF => Some(("seguiemj.ttf", 0)), // emoji, drawn in one colour
-        _ => None,
-    }
+fn index_of(file: &str) -> u32 {
+    FALLBACKS.iter().find(|(f, _)| *f == file).map_or(0, |(_, i)| *i)
 }
 
 /// The black-and-white theme, applied regardless of the Windows light/dark setting.
@@ -1341,15 +1371,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_fonts_by_script() {
-        assert_eq!(fallback_font('a'), None);
-        assert_eq!(fallback_font('ж'), None); // Cyrillic is in the text fonts
-        assert_eq!(fallback_font('അ').map(|f| f.0), Some("Nirmala.ttc"));
-        assert_eq!(fallback_font('ह').map(|f| f.0), Some("Nirmala.ttc"));
-        assert_eq!(fallback_font('한').map(|f| f.0), Some("malgun.ttf"));
-        assert_eq!(fallback_font('日').map(|f| f.0), Some("YuGothR.ttc"));
-        assert_eq!(fallback_font('ا').map(|f| f.0), Some("segoeui.ttf"));
-        assert_eq!(fallback_font('🔥').map(|f| f.0), Some("seguiemj.ttf"));
+    fn fallback_fonts_cover_scripts_and_symbols() {
+        let ctx = egui::Context::default();
+        let mut f = Fonts::new(&ctx);
+        // Malayalam, Korean, Japanese, an emoji, a control-knobs emoji with its selector, a script S.
+        f.cover(&ctx, "Kiliye \u{0D05} \u{D55C} \u{65E5}\u{3042} \u{1F525} \u{1F39B}\u{FE0F} \u{1D4E2}");
+        for c in ['\u{0D05}', '\u{D55C}', '\u{65E5}', '\u{3042}', '\u{1F525}', '\u{1F39B}', '\u{1D4E2}'] {
+            let loaded = f.loaded.clone();
+            assert!(loaded.into_iter().any(|l| f.has_glyph(l, index_of(l), c)), "{c:?} not covered by {:?}", f.loaded);
+        }
+        // Plain Latin text loads nothing new.
+        let before = f.loaded.len();
+        f.cover(&ctx, "Plain title");
+        assert_eq!(f.loaded.len(), before);
     }
 
     #[test]
