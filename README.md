@@ -15,6 +15,23 @@
   <a href="#build-from-source">Build from source</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/liked.png" width="860" alt="NoWave showing Liked Songs, with a track in the player bar">
+</p>
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/queue.png" alt="The Queue view"></td>
+    <td><img src="docs/screenshots/search.png" alt="Search results for an artist"></td>
+    <td><img src="docs/screenshots/playlists.png" alt="Your playlists"></td>
+  </tr>
+  <tr>
+    <td align="center">Queue</td>
+    <td align="center">Search</td>
+    <td align="center">Playlists</td>
+  </tr>
+</table>
+
 > NoWave is a personal, non-commercial project. It is not affiliated with, endorsed by or
 > sponsored by Spotify. Spotify is a trademark of Spotify AB. The Spotify logo appears in the
 > app only to attribute Spotify content, as Spotify's Design Guidelines require.
