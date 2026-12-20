@@ -5,7 +5,7 @@ use crate::webapi::{Account, Item, SearchResults, WebCmd, WebEvent};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, WidgetInfo, pos2, vec2,
+    RichText, Sense, Stroke, TextureHandle, TextureOptions, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -15,6 +15,8 @@ use tokio::sync::mpsc::UnboundedSender;
 const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const ART_SIZE: f32 = 56.0;
+/// The Spotify DJ's playlist URI.
+const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 /// Official white full logo (Spotify design guidelines: monochrome white on dark backgrounds,
 /// at least 70 px wide, clear space of half the icon height, never on top of artwork).
 const LOGO_PNG: &[u8] = include_bytes!("../assets/spotify-full-logo-white.png");
@@ -593,6 +595,13 @@ impl App {
                     ui.label(RichText::new("Add a Client ID to config.toml to log in.").small().color(MUTED));
                 }
             }
+            let dj = ui
+                .add_enabled(self.ready(), egui::Button::new(RichText::new("Play DJ").color(TEXT)))
+                .on_hover_text("Starts your Spotify DJ mix. Experimental: Soloist doesn't document DJ support.");
+            if dj.clicked() {
+                self.control(Control::PlayUri(DJ_URI.to_owned()));
+                ui.close();
+            }
             ui.separator();
             let busy = matches!(self.proc, Proc::Starting | Proc::Stopping);
             let running = matches!(self.proc, Proc::Running { .. });
@@ -620,19 +629,22 @@ impl App {
     }
 
     fn now_playing(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width();
-        let side = (width * 0.3).floor();
-        let centre = width - 2.0 * side;
-        let height = 64.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(vec2(side, height), Layout::left_to_right(Align::Center), |ui| self.track_info(ui));
-            ui.allocate_ui_with_layout(vec2(centre, height), Layout::top_down(Align::Center), |ui| {
-                self.controls(ui);
-                self.progress(ui);
-            });
-            ui.allocate_ui_with_layout(vec2(side, height), Layout::top_down(Align::Max), |ui| self.attribution_and_volume(ui));
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+        let side = (bar.width() * 0.3).floor();
+        let left = Rect::from_min_max(bar.min, pos2(bar.left() + side, bar.bottom()));
+        let right = Rect::from_min_max(pos2(bar.right() - side, bar.top()), bar.max);
+        let mid = Rect::from_min_max(pos2(left.right(), bar.top()), pos2(right.left(), bar.bottom()));
+        ui.scope_builder(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
+            self.track_info(ui)
         });
+        let (controls, progress) = ui
+            .scope_builder(UiBuilder::new().max_rect(mid).layout(Layout::top_down(Align::Center)), |ui| {
+                let c = ui.scope(|ui| self.controls(ui)).response.rect;
+                let p = ui.scope(|ui| self.progress(ui)).response.rect;
+                (c.center().y, p.center().y)
+            })
+            .inner;
+        self.attribution_and_volume(ui, right, controls, progress);
     }
 
     fn track_info(&mut self, ui: &mut egui::Ui) {
@@ -753,27 +765,27 @@ impl App {
         }
     }
 
-    fn attribution_and_volume(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.y = 0.0;
+    /// The Spotify logo on the controls row and volume on the seek row, both flush right.
+    fn attribution_and_volume(&mut self, ui: &mut egui::Ui, zone: Rect, logo_y: f32, volume_y: f32) {
+        // The volume rail is inset by its handle radius; the logo ends where the rail does.
+        let edge = zone.right() - 6.0;
         // The logo attributes the content shown, so it appears only with a track.
         if self.player.track.is_some()
             && let Some(logo) = self.logo(ui.ctx())
         {
             let s = logo.resolution_vec2();
             let size = vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT);
-            ui.add(egui::Image::from_texture(&logo).fit_to_exact_size(size)).on_hover_text("Content provided by Spotify");
-            // Clear space of half the logo's height before anything else.
-            ui.add_space(LOGO_HEIGHT / 2.0 + 2.0);
-        } else {
-            ui.add_space(LOGO_HEIGHT + LOGO_HEIGHT / 2.0 + 2.0);
+            let rect = Rect::from_min_size(pos2(edge - size.x, logo_y - size.y / 2.0), size);
+            ui.put(rect, egui::Image::from_texture(&logo).fit_to_exact_size(size)).on_hover_text("Content provided by Spotify");
         }
 
         let mut value = self.player.volume_drag.unwrap_or(self.player.volume);
         let mut commit = None;
         let enabled = self.ready();
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+        let row = Rect::from_min_max(pos2(zone.left(), volume_y - 8.0), pos2(zone.right(), volume_y + 8.0));
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+            {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let bar_w = (ui.available_width() - 28.0).clamp(48.0, 110.0);
                 let (resp, v) = scrub(ui, value as f64, 100.0, bar_w, enabled, "Volume");
                 if let Some(v) = v {
@@ -785,7 +797,7 @@ impl App {
                 }
                 let icon = if value < 0.5 { Icon::Mute } else { Icon::Volume };
                 ui.label(self.icon(icon, 14.0).color(MUTED)).on_hover_text(format!("Volume {value:.0}%"));
-            });
+            }
         });
         if let Some(v) = commit {
             self.player.volume = v;
@@ -1308,11 +1320,11 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("header")
-            .frame(Frame::new().fill(BG).inner_margin(Margin { left: 16, right: 12, top: 10, bottom: 10 }))
+            .frame(Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 16, top: 12, bottom: 12 }))
             .show_separator_line(false)
             .show(ui, |ui| self.header(ui));
         egui::Panel::bottom("now-playing")
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 12)))
+            .frame(Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 24, top: 14, bottom: 14 }))
             .show_separator_line(false)
             .resizable(false)
             .show(ui, |ui| self.now_playing(ui));
