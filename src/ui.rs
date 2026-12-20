@@ -15,8 +15,6 @@ use tokio::sync::mpsc::UnboundedSender;
 const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const ART_SIZE: f32 = 56.0;
-/// The Spotify DJ's playlist URI.
-const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 /// Official white full logo (Spotify design guidelines: monochrome white on dark backgrounds,
 /// at least 70 px wide, clear space of half the icon height, never on top of artwork).
 const LOGO_PNG: &[u8] = include_bytes!("../assets/spotify-full-logo-white.png");
@@ -594,13 +592,6 @@ impl App {
                 Account::NotConfigured => {
                     ui.label(RichText::new("Add a Client ID to config.toml to log in.").small().color(MUTED));
                 }
-            }
-            let dj = ui
-                .add_enabled(self.ready(), egui::Button::new(RichText::new("Play DJ").color(TEXT)))
-                .on_hover_text("Starts your Spotify DJ mix. Experimental: Soloist doesn't document DJ support.");
-            if dj.clicked() {
-                self.control(Control::PlayUri(DJ_URI.to_owned()));
-                ui.close();
             }
             ui.separator();
             let busy = matches!(self.proc, Proc::Starting | Proc::Stopping);
