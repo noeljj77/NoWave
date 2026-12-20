@@ -210,13 +210,17 @@ impl Track {
         })
     }
 
-    /// https://open.spotify.com link for "spotify:<kind>:<id>" URIs.
     pub fn web_url(&self) -> Option<String> {
-        let mut parts = self.uri.split(':');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some("spotify"), Some(kind), Some(id)) => Some(format!("https://open.spotify.com/{kind}/{id}")),
-            _ => None,
-        }
+        web_url(&self.uri)
+    }
+}
+
+/// https://open.spotify.com link for "spotify:<kind>:<id>" URIs.
+pub fn web_url(uri: &str) -> Option<String> {
+    let mut parts = uri.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("spotify"), Some(kind), Some(id), None) => Some(format!("https://open.spotify.com/{kind}/{id}")),
+        _ => None,
     }
 }
 
@@ -235,6 +239,10 @@ pub enum Control {
     Repeat(Repeat),
     GetState,
     GetQueue(u32),
+    /// Make this device the active Spotify Connect device, taking over playback.
+    Activate,
+    /// Add a track URI to the end of the user's queue.
+    AddToQueue(String),
 }
 
 impl Control {
@@ -259,6 +267,8 @@ impl Control {
             Control::Shuffle(on) => vec![cmd("set_shuffle", json!({ "enabled": on }))],
             Control::GetState => vec![cmd("get_state", none)],
             Control::GetQueue(limit) => vec![cmd("get_queue", json!({ "limit": limit }))],
+            Control::Activate => vec![cmd("activate", none)],
+            Control::AddToQueue(uri) => vec![cmd("add_to_queue", json!({ "uri": uri }))],
             Control::Repeat(mode) => {
                 let ctx = |on| cmd("set_repeat_context", json!({ "enabled": on }));
                 let trk = |on| cmd("set_repeat_track", json!({ "enabled": on }));
@@ -332,6 +342,10 @@ mod tests {
         assert_eq!(m[0], json!({"type":"command","command":"set_repeat_context","enabled":false}));
         assert_eq!(m[1], json!({"type":"command","command":"set_repeat_track","enabled":true}));
         assert_eq!(Control::Seek(30000).messages()[0]["position_ms"], 30000);
+        assert_eq!(Control::Activate.messages()[0], json!({"type":"command","command":"activate"}));
+        assert_eq!(Control::AddToQueue("spotify:track:a".into()).messages()[0]["uri"], "spotify:track:a");
+        assert_eq!(web_url("spotify:album:x").as_deref(), Some("https://open.spotify.com/album/x"));
+        assert_eq!(web_url("spotify:user:u:collection"), None);
         assert_eq!(
             Control::PlayUri("spotify:album:x".into()).messages()[0],
             json!({"type":"command","command":"play","uri":"spotify:album:x"})

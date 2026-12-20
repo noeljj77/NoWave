@@ -17,6 +17,11 @@ const MAX_RETRIES: u32 = 3;
 const PAGE_SIZE: u32 = 50;
 /// Upper bound on playlists fetched (20 pages).
 const MAX_PLAYLISTS: usize = 1000;
+/// Playlist items come 100 per page.
+const PLAYLIST_PAGE: u32 = 100;
+const RELEASES: &str = "https://api.github.com/repos/noeljj77/NoWave/releases/latest";
+const NEEDS_RELOGIN: &str =
+    "NoWave needs new Spotify permissions for this. Open the menu at the top right, log out, then log in again.";
 
 #[derive(Debug)]
 pub enum WebCmd {
@@ -26,6 +31,14 @@ pub enum WebCmd {
     LoadPlaylists,
     /// Liked Songs page starting at this offset.
     LoadLiked(u32),
+    /// The last 50 tracks played.
+    LoadRecent,
+    /// One page of a playlist's tracks.
+    LoadPlaylist { uri: String, offset: u32 },
+    /// Whether a track is in Liked Songs.
+    CheckSaved(String),
+    /// Add a track to Liked Songs (true) or remove it (false).
+    Save { uri: String, saved: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +58,13 @@ pub enum WebEvent {
     /// One page of Liked Songs; `offset` 0 replaces the list, later pages append.
     /// `next` is the offset of the following page (unavailable tracks are skipped but still count).
     Liked { offset: u32, next: u32, items: Vec<Item>, total: u32 },
+    Recent(Vec<Item>),
+    /// One page of a playlist; `offset` 0 replaces the list.
+    PlaylistTracks { uri: String, offset: u32, next: u32, items: Vec<Item>, total: u32 },
+    /// Whether a track is in Liked Songs, after a check or a change.
+    Saved { uri: String, saved: bool, changed: bool },
+    /// A newer NoWave release is out: version and release page.
+    Update { version: String, url: String },
     Error(String),
 }
 
@@ -105,6 +125,12 @@ struct WebApi {
 
 async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>, n: Notifier) {
     let send = |e| n.send(Event::Web(e));
+    let update_notifier = n.clone();
+    tokio::spawn(async move {
+        if let Some((version, url)) = latest_release().await {
+            update_notifier.send(Event::Web(WebEvent::Update { version, url }));
+        }
+    });
     let Some(client_id) = client_id else {
         send(WebEvent::Account(Account::NotConfigured));
         while rx.recv().await.is_some() {}
@@ -155,6 +181,24 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
             },
             WebCmd::LoadLiked(offset) => match api.liked(offset).await {
                 Ok((items, next, total)) => send(WebEvent::Liked { offset, next, items, total }),
+                Err(e) => api.report(e, &n),
+            },
+            WebCmd::LoadRecent => match api.recent().await {
+                Ok(items) => send(WebEvent::Recent(items)),
+                Err(e) => api.report(e, &n),
+            },
+            WebCmd::LoadPlaylist { uri, offset } => match api.playlist(&uri, offset).await {
+                Ok((items, next, total)) => send(WebEvent::PlaylistTracks { uri, offset, next, items, total }),
+                Err(e) => api.report(e, &n),
+            },
+            WebCmd::CheckSaved(uri) => match api.is_saved(&uri).await {
+                Ok(saved) => send(WebEvent::Saved { uri, saved, changed: false }),
+                // A check is background work: stay quiet unless the login itself is gone.
+                Err(ApiError::NeedLogin) => api.report(ApiError::NeedLogin, &n),
+                Err(e) => tracing::debug!(?e, "saved check failed"),
+            },
+            WebCmd::Save { uri, saved } => match api.set_saved(&uri, saved).await {
+                Ok(()) => send(WebEvent::Saved { uri, saved, changed: true }),
                 Err(e) => api.report(e, &n),
             },
         }
@@ -223,22 +267,57 @@ impl WebApi {
         Ok((page.items.into_iter().filter_map(|s| s.track).map(RawTrack::into_item).collect(), next, page.total))
     }
 
-    /// GET with a fresh token. 401 refreshes once; short 429s are waited out (Retry-After).
+    /// The last 50 tracks played, newest first.
+    async fn recent(&mut self) -> Result<Vec<Item>, ApiError> {
+        let page: Page<Played> = self.get(&format!("{API}/me/player/recently-played?limit=50")).await?;
+        Ok(page.items.into_iter().filter_map(|p| p.track).map(RawTrack::into_item).collect())
+    }
+
+    /// One page of a playlist's tracks, the offset of the next page, and the total.
+    async fn playlist(&mut self, uri: &str, offset: u32) -> Result<(Vec<Item>, u32, u32), ApiError> {
+        let id = uri.strip_prefix("spotify:playlist:").ok_or_else(|| ApiError::Other("Not a playlist.".into()))?;
+        let url = format!("{API}/playlists/{id}/items?limit={PLAYLIST_PAGE}&offset={offset}&additional_types=track");
+        let page: Page<PlaylistEntry> = self.get(&url).await?;
+        let next = offset + page.items.len() as u32;
+        let items = page.items.into_iter().filter_map(|e| e.item.or(e.track)).filter(|t| !t.uri.is_empty());
+        Ok((items.map(RawTrack::into_item).collect(), next, page.total))
+    }
+
+    async fn is_saved(&mut self, uri: &str) -> Result<bool, ApiError> {
+        let url = with_uris(&format!("{API}/me/library/contains"), uri)?;
+        let flags: Vec<bool> = self.get(url.as_str()).await?;
+        Ok(flags.first().copied().unwrap_or(false))
+    }
+
+    async fn set_saved(&mut self, uri: &str, saved: bool) -> Result<(), ApiError> {
+        let url = with_uris(&format!("{API}/me/library"), uri)?;
+        let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, url.as_str()).await.map(drop)
+    }
+
     async fn get<T: DeserializeOwned>(&mut self, url: &str) -> Result<T, ApiError> {
+        let bytes = self.send(reqwest::Method::GET, url).await?;
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Other(format!("Unexpected response: {e}")))
+    }
+
+    /// A request with a fresh token, returning the body. 401 refreshes once; short 429s are
+    /// waited out (Retry-After).
+    async fn send(&mut self, method: reqwest::Method, url: &str) -> Result<Vec<u8>, ApiError> {
         let mut refreshed = false;
         for _ in 0..=MAX_RETRIES {
             let token = self.access_token().await?;
             let resp = self
                 .http
-                .get(url)
+                .request(method.clone(), url)
                 .bearer_auth(token)
+                .header(reqwest::header::CONTENT_LENGTH, 0)
                 .send()
                 .await
                 .map_err(|e| ApiError::Other(format!("Network error: {e}")))?;
             match resp.status().as_u16() {
                 200..=299 => {
                     let bytes = resp.bytes().await.map_err(|e| ApiError::Other(format!("Network error: {e}")))?;
-                    return serde_json::from_slice(&bytes).map_err(|e| ApiError::Other(format!("Unexpected response: {e}")));
+                    return Ok(bytes.to_vec());
                 }
                 401 if !refreshed => {
                     refreshed = true;
@@ -256,7 +335,12 @@ impl WebApi {
                 }
                 status => {
                     let body = resp.text().await.unwrap_or_default();
-                    return Err(ApiError::Other(format!("Spotify returned {status}: {}", api_message(&body))));
+                    let message = api_message(&body);
+                    // Logins from before a feature was added lack its scope.
+                    if status == 403 && message.to_lowercase().contains("scope") {
+                        return Err(ApiError::Other(NEEDS_RELOGIN.into()));
+                    }
+                    return Err(ApiError::Other(format!("Spotify returned {status}: {message}")));
                 }
             }
         }
@@ -279,6 +363,39 @@ impl WebApi {
         self.tokens = Some(self.auth.refresh_tokens(old).await?);
         Ok(())
     }
+}
+
+/// The latest GitHub release, if it is newer than this build.
+async fn latest_release() -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        html_url: String,
+    }
+    let resp = reqwest::Client::new()
+        .get(RELEASES)
+        .header(reqwest::header::USER_AGENT, "NoWave")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    let release: Release = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+    let version = release.tag_name.trim_start_matches('v').to_owned();
+    newer(&version, env!("CARGO_PKG_VERSION")).then_some((version, release.html_url))
+}
+
+/// True when dotted version `a` is above `b` (missing parts count as 0).
+fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    let (mut a, mut b) = (parts(a), parts(b));
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    a > b
+}
+
+fn with_uris(base: &str, uri: &str) -> Result<reqwest::Url, ApiError> {
+    reqwest::Url::parse_with_params(base, [("uris", uri)]).map_err(|e| ApiError::Other(e.to_string()))
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
@@ -330,6 +447,21 @@ impl<T> Default for Page<T> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Saved {
+    track: Option<RawTrack>,
+}
+
+/// A recently played entry.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Played {
+    track: Option<RawTrack>,
+}
+
+/// A playlist entry: `item` is current, `track` the deprecated name; either can be null.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlaylistEntry {
+    item: Option<RawTrack>,
     track: Option<RawTrack>,
 }
 
@@ -460,6 +592,33 @@ mod tests {
         let items: Vec<_> = page.items.into_iter().filter_map(|s| s.track).map(RawTrack::into_item).collect();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].detail, "A · Al");
+    }
+
+    #[test]
+    fn playlist_and_recent_pages_map_to_items() {
+        let body = r#"{"items":[{"item":{"uri":"spotify:track:1","name":"New","artists":[{"name":"A"}],
+            "album":{"name":"Al"},"duration_ms":1000}},{"track":{"uri":"spotify:track:2","name":"Old"}},
+            {"item":null,"track":null}],"total":3}"#;
+        let page: Page<PlaylistEntry> = serde_json::from_str(body).unwrap();
+        let items: Vec<_> = page.items.into_iter().filter_map(|e| e.item.or(e.track)).map(RawTrack::into_item).collect();
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["New", "Old"]);
+        let recent = r#"{"items":[{"track":{"uri":"spotify:track:9","name":"R"},"played_at":"x"}]}"#;
+        let page: Page<Played> = serde_json::from_str(recent).unwrap();
+        assert_eq!(page.items[0].track.as_ref().unwrap().name, "R");
+        assert_eq!(
+            with_uris("https://api.spotify.com/v1/me/library", "spotify:track:1").unwrap().as_str(),
+            "https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A1"
+        );
+    }
+
+    #[test]
+    fn version_comparison() {
+        assert!(newer("0.3.0", "0.2.0"));
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(newer("1.0", "0.9.9"));
+        assert!(!newer("0.2.0", "0.2.0"));
+        assert!(!newer("0.2", "0.2.0"));
+        assert!(!newer("0.1.9", "0.2.0"));
     }
 
     #[test]

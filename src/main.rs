@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod autostart;
 mod cache;
 mod config;
 mod soloist;
+mod taskbar;
 mod tray;
 mod ui;
 mod webapi;
@@ -20,6 +22,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // Windows starts NoWave with --hidden at sign-in (Start with Windows).
+    let start_hidden = std::env::args().any(|a| a == autostart::HIDDEN_FLAG);
     let (cfg, config_warning) = config::load();
     let supervisor = RefCell::new(None);
 
@@ -45,7 +49,7 @@ fn main() -> eframe::Result {
             tray::spawn(cmd.clone());
             let fonts = ui::Fonts::new(&cc.egui_ctx);
             ui::install_style(&cc.egui_ctx);
-            let app = ui::App::new(rx, cmd.clone(), web, &cfg, config_warning, fonts);
+            let app = ui::App::new(rx, cmd.clone(), web, &cfg, config_warning, fonts, start_hidden);
             *supervisor.borrow_mut() = Some((cmd, handle));
             Ok(Box::new(app))
         }),

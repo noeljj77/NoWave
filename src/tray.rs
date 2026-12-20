@@ -27,9 +27,9 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_SHOW: usize = 1;
-const ID_PLAY: usize = 2;
-const ID_NEXT: usize = 3;
-const ID_PREV: usize = 4;
+pub const ID_PLAY: usize = 2;
+pub const ID_NEXT: usize = 3;
+pub const ID_PREV: usize = 4;
 const ID_QUIT: usize = 5;
 const HOTKEYS: [(i32, u16); 3] =
     [(ID_PLAY as i32, VK_MEDIA_PLAY_PAUSE), (ID_NEXT as i32, VK_MEDIA_NEXT_TRACK), (ID_PREV as i32, VK_MEDIA_PREV_TRACK)];
@@ -84,7 +84,7 @@ fn show_main() {
 }
 
 /// NoWave's eframe window: the top-level window of this process titled "NoWave".
-fn main_window() -> Option<HWND> {
+pub fn main_window() -> Option<HWND> {
     let title = wide("NoWave");
     let mut h: HWND = std::ptr::null_mut();
     loop {
@@ -180,7 +180,8 @@ unsafe fn menu(hwnd: HWND) {
     }
 }
 
-fn command(id: usize) {
+/// Runs a tray menu, media key or taskbar button command.
+pub fn command(id: usize) {
     match id {
         ID_SHOW => show_main(),
         ID_PLAY => play_pause(),

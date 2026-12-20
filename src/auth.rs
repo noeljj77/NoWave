@@ -14,7 +14,13 @@ const AUTH_URL: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 const CALLBACK_ADDR: &str = "127.0.0.1:8888";
-const SCOPES: [&str; 3] = ["playlist-read-private", "playlist-read-collaborative", "user-library-read"];
+const SCOPES: [&str; 5] = [
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "user-library-read",
+    "user-library-modify",
+    "user-read-recently-played",
+];
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const KEYRING_SERVICE: &str = "NoWave";
 const KEYRING_USER: &str = "spotify-refresh-token";

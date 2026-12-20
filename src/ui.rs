@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::soloist::model::{Control, Options, Position, QueueItem, Repeat, Source, Status, Track};
+use crate::soloist::model::{Control, Options, Position, QueueItem, Repeat, Source, Status, Track, web_url};
 use crate::soloist::{Cmd, Event, PlayerEvent, Proc};
 use crate::webapi::{Account, Item, SearchResults, WebCmd, WebEvent};
 use egui::text::{LayoutJob, TextWrapping};
@@ -16,10 +16,19 @@ use tokio::sync::mpsc::UnboundedSender;
 const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const ART_SIZE: f32 = 56.0;
+const SHORTCUTS: &str = "Space  Play or pause\n\
+Ctrl+Right / Ctrl+Left  Next / previous\n\
+Right / Left  Seek 5 s\n\
+Ctrl+Up / Ctrl+Down  Volume\n\
+Ctrl+F  Search\n\
+Ctrl+1 \u{2026} Ctrl+5  Switch tabs\n\
+Ctrl+M  Mini player\n\
+Esc  Back";
 /// Official white full logo (Spotify design guidelines: monochrome white on dark backgrounds,
 /// at least 70 px wide, clear space of half the icon height, never on top of artwork).
 const LOGO_PNG: &[u8] = include_bytes!("../assets/spotify-full-logo-white.png");
 const LOGO_HEIGHT: f32 = 22.0;
+const MINI_SIZE: Vec2 = vec2(460.0, 164.0);
 const ICON_FONTS: [&str; 2] = [r"C:\Windows\Fonts\segmdl2.ttf", r"C:\Windows\Fonts\SegoeIcons.ttf"];
 const UI_FONT: &str = r"C:\Windows\Fonts\segoeui.ttf";
 const UI_SEMIBOLD_FONT: &str = r"C:\Windows\Fonts\seguisb.ttf";
@@ -55,6 +64,10 @@ enum Icon {
     Warning,
     Info,
     Music,
+    Heart,
+    HeartFill,
+    Mini,
+    Expand,
 }
 
 impl Icon {
@@ -75,6 +88,10 @@ impl Icon {
             Icon::Warning => ("\u{E7BA}", "!"),
             Icon::Info => ("\u{E946}", "i"),
             Icon::Music => ("\u{E8D6}", ""),
+            Icon::Heart => ("\u{EB51}", "Like"),
+            Icon::HeartFill => ("\u{EB52}", "Liked"),
+            Icon::Mini => ("\u{E73F}", "Mini"),
+            Icon::Expand => ("\u{E740}", "Full"),
         }
     }
 }
@@ -253,6 +270,34 @@ enum Tab {
     Search,
     Playlists,
     Liked,
+    Recent,
+}
+
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Queue, "Queue"),
+    (Tab::Search, "Search"),
+    (Tab::Playlists, "Playlists"),
+    (Tab::Liked, "Liked Songs"),
+    (Tab::Recent, "Recent"),
+];
+
+/// What a list row asked for.
+enum RowAction {
+    Play(String),
+    Queue(String),
+    /// Open the playlist at this index of the user's playlists.
+    Open(usize),
+}
+
+/// A playlist opened from the Playlists tab.
+struct OpenList {
+    item: Item,
+    tracks: Vec<Item>,
+    next: u32,
+    total: Option<u32>,
+    loading: bool,
+    /// Spotify refused to list its songs.
+    failed: Option<String>,
 }
 
 pub struct App {
@@ -275,6 +320,20 @@ pub struct App {
     /// None until the first page has loaded.
     liked_total: Option<u32>,
     loading_liked: bool,
+    recent: Option<Vec<Item>>,
+    loading_recent: bool,
+    open: Option<OpenList>,
+    /// Whether the current track is in Liked Songs: (track URI, saved).
+    saved: Option<(String, bool)>,
+    mini: bool,
+    full_size: Option<Vec2>,
+    focus_search: bool,
+    autostart: bool,
+    /// A newer release: (version, page URL).
+    update: Option<(String, String)>,
+    /// Hide to the tray once the first frames are drawn (started with --hidden).
+    start_hidden: bool,
+    frames: u32,
     device_name: String,
     config_warning: Option<String>,
     proc: Proc,
@@ -333,6 +392,8 @@ struct Row<'a> {
     subtitle: &'a str,
     explicit: bool,
     duration_ms: Option<f64>,
+    /// A click opens it (a playlist) instead of a double-click playing it.
+    opens: bool,
 }
 
 impl App {
@@ -343,6 +404,7 @@ impl App {
         cfg: &Config,
         config_warning: Option<String>,
         fonts: Fonts,
+        start_hidden: bool,
     ) -> Self {
         Self {
             events,
@@ -361,6 +423,17 @@ impl App {
             liked_next: 0,
             liked_total: None,
             loading_liked: false,
+            recent: None,
+            loading_recent: false,
+            open: None,
+            saved: None,
+            mini: false,
+            full_size: None,
+            focus_search: false,
+            autostart: crate::autostart::enabled(),
+            update: None,
+            start_hidden,
+            frames: 0,
             device_name: cfg.soloist.device_name.clone(),
             config_warning,
             proc: Proc::NotRunning,
@@ -431,18 +504,58 @@ impl App {
                 if matches!(e, PlayerEvent::Track(_) | PlayerEvent::Snapshot { .. }) {
                     self.soloist_error = None; // playback moved on; the last error is stale
                 }
-                self.apply_player(e, ctx)
+                self.apply_player(e, ctx);
+                self.check_saved();
             }
             Event::SoloistError(m) => self.soloist_error = Some(m),
             Event::Web(WebEvent::Account(a)) => {
-                if !matches!(a, Account::LoggedIn { .. }) {
+                let logged_in = matches!(a, Account::LoggedIn { .. });
+                if !logged_in {
                     self.results = None;
                     self.playlists = None;
                     self.liked.clear();
                     self.liked_total = None;
+                    self.recent = None;
+                    self.open = None;
                 }
+                self.saved = None;
                 self.account = a;
+                if logged_in {
+                    self.check_saved();
+                }
             }
+            Event::Web(WebEvent::Recent(items)) => {
+                for i in &items {
+                    self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
+                }
+                self.loading_recent = false;
+                self.recent = Some(items);
+            }
+            Event::Web(WebEvent::PlaylistTracks { uri, offset, next, items, total }) => {
+                for i in &items {
+                    self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
+                }
+                if let Some(o) = self.open.as_mut().filter(|o| o.item.uri == uri) {
+                    o.loading = false;
+                    if offset == 0 {
+                        o.tracks.clear();
+                    }
+                    o.tracks.extend(items);
+                    o.next = next;
+                    o.total = Some(total);
+                }
+            }
+            Event::Web(WebEvent::Saved { uri, saved, changed }) => {
+                if self.player.track.as_ref().is_some_and(|t| t.uri == uri) {
+                    self.saved = Some((uri, saved));
+                }
+                // Keep Liked Songs in step once it has been loaded.
+                if changed && self.liked_total.is_some() && !self.loading_liked {
+                    self.loading_liked = true;
+                    let _ = self.web.send(WebCmd::LoadLiked(0));
+                }
+            }
+            Event::Web(WebEvent::Update { version, url }) => self.update = Some((version, url)),
             Event::Web(WebEvent::Playlists(items)) => {
                 for i in &items {
                     self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
@@ -474,6 +587,13 @@ impl App {
                 self.searching = false;
                 self.loading_playlists = false;
                 self.loading_liked = false;
+                self.loading_recent = false;
+                // A playlist that won't list its songs gets its own message on its page.
+                if let Some(o) = self.open.as_mut().filter(|o| o.loading) {
+                    o.loading = false;
+                    o.failed = Some(m);
+                    return;
+                }
                 self.web_error = Some(m);
             }
         }
@@ -507,6 +627,48 @@ impl App {
 
     fn ready(&self) -> bool {
         self.socket && self.logged_in == Some(true)
+    }
+
+    fn logged_in(&self) -> bool {
+        matches!(self.account, Account::LoggedIn { .. })
+    }
+
+    /// Asks whether the current track is in Liked Songs, once per track.
+    fn check_saved(&mut self) {
+        let Some(t) = &self.player.track else {
+            self.saved = None;
+            return;
+        };
+        if !self.logged_in() || !t.uri.starts_with("spotify:track:") {
+            return;
+        }
+        if self.saved.as_ref().is_none_or(|(uri, _)| *uri != t.uri) {
+            self.saved = Some((t.uri.clone(), false));
+            let _ = self.web.send(WebCmd::CheckSaved(t.uri.clone()));
+        }
+    }
+
+    fn toggle_saved(&mut self) {
+        if let Some((uri, saved)) = &mut self.saved {
+            *saved = !*saved;
+            let _ = self.web.send(WebCmd::Save { uri: uri.clone(), saved: *saved });
+        }
+    }
+
+    fn act(&mut self, action: RowAction) {
+        match action {
+            RowAction::Play(uri) => self.play(uri),
+            RowAction::Queue(uri) => {
+                self.soloist_error = None;
+                self.control(Control::AddToQueue(uri));
+            }
+            RowAction::Open(i) => {
+                let Some(item) = self.playlists.as_ref().and_then(|p| p.get(i)).cloned() else { return };
+                self.web_error = None;
+                let _ = self.web.send(WebCmd::LoadPlaylist { uri: item.uri.clone(), offset: 0 });
+                self.open = Some(OpenList { item, tracks: Vec::new(), next: 0, total: None, loading: true, failed: None });
+            }
+        }
     }
 
     /// Short status for the header, and the full sentence for its tooltip.
@@ -563,15 +725,16 @@ impl App {
             ui.label(RichText::new("NoWave").font(semibold(16.0)).color(TEXT))
                 .on_hover_text("A lightweight player for Spotify");
             ui.add_space(10.0);
-            for (tab, label) in
-                [(Tab::Queue, "Queue"), (Tab::Search, "Search"), (Tab::Playlists, "Playlists"), (Tab::Liked, "Liked Songs")]
-            {
+            for (tab, label) in TABS {
                 if chip(ui, self.tab == tab, label).clicked() {
-                    self.tab = tab;
+                    self.select_tab(tab);
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.menu(ui);
+                if self.icon_button(ui, Icon::Mini, 14.0, true, "Mini player (Ctrl+M)").clicked() {
+                    self.set_mini(ui.ctx(), true);
+                }
                 ui.add_space(4.0);
                 let (mark, short, long) = self.status();
                 status_mark(ui, mark, short).on_hover_text(long);
@@ -597,11 +760,51 @@ impl App {
         });
     }
 
-    /// The ⋯ menu: account and Soloist actions.
+    fn select_tab(&mut self, tab: Tab) {
+        // Choosing Playlists again goes back to the list.
+        if tab == Tab::Playlists && self.tab == Tab::Playlists {
+            self.open = None;
+        }
+        // An error belongs to the view that hit it; a new view tries again.
+        if tab != self.tab {
+            self.web_error = None;
+        }
+        self.tab = tab;
+    }
+
+    /// The ⋯ menu: playback, window, account and Soloist actions.
     fn menu(&mut self, ui: &mut egui::Ui) {
         let label = self.icon(Icon::More, 16.0);
-        ui.menu_button(label, |ui| {
-            ui.set_min_width(200.0);
+        let menu = ui.menu_button(label, |ui| {
+            ui.set_min_width(220.0);
+            if let Some((version, url)) = self.update.clone() {
+                if ui.button(RichText::new(format!("Get NoWave {version}")).font(semibold(14.0)).color(TEXT)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    ui.close();
+                }
+                ui.separator();
+            }
+            let here = ui
+                .add_enabled(self.ready(), egui::Button::new(RichText::new("Play on this device").color(TEXT)))
+                .on_hover_text(format!("Move what's playing on your other devices to {}", self.device_name));
+            if here.clicked() {
+                self.soloist_error = None;
+                self.control(Control::Activate);
+                ui.close();
+            }
+            if ui.button(RichText::new("Mini player").color(TEXT)).on_hover_text("Ctrl+M").clicked() {
+                self.set_mini(ui.ctx(), true);
+                ui.close();
+            }
+            let mut autostart = self.autostart;
+            if ui.checkbox(&mut autostart, RichText::new("Start with Windows").color(TEXT)).changed() {
+                match crate::autostart::set(autostart) {
+                    Ok(()) => self.autostart = autostart,
+                    Err(e) => self.soloist_error = Some(e),
+                }
+            }
+            ui.label(RichText::new("Keyboard shortcuts").small().color(MUTED)).on_hover_text(SHORTCUTS);
+            ui.separator();
             match &self.account {
                 Account::LoggedIn { name, .. } => {
                     ui.label(RichText::new(format!("Logged in as {name}")).small().color(MUTED));
@@ -639,9 +842,13 @@ impl App {
                 let _ = self.cmd.send(Cmd::Start);
                 ui.close();
             }
-        })
-        .response
-        .on_hover_text("Account and Soloist");
+        });
+        if self.update.is_some() {
+            // A dot on the menu button says an update is waiting inside.
+            let r = menu.response.rect;
+            ui.painter().circle_filled(pos2(r.right() - 5.0, r.top() + 5.0), 3.5, TEXT);
+        }
+        menu.response.on_hover_text(if self.update.is_some() { "Menu: an update is available" } else { "Menu" });
     }
 
     fn login(&mut self) {
@@ -681,16 +888,21 @@ impl App {
                 self.paint_icon(ui.painter(), rect.center(), Icon::Music, 20.0, MUTED);
             }
         }
+        let like = self.saved.as_ref().filter(|(uri, _)| track.as_ref().is_some_and(|t| t.uri == *uri)).map(|(_, s)| *s);
+        let text_w = ui.available_width() - if like.is_some() { 40.0 } else { 0.0 };
+        let mut here = false;
         ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width());
+            ui.set_max_width(text_w);
             let Some(track) = track else {
                 ui.label(RichText::new("Nothing playing").font(semibold(14.0)).color(TEXT));
-                let hint = if self.ready() {
-                    format!("Pick {} in Spotify, or play something from Search.", self.device_name)
+                if self.ready() {
+                    here = ui
+                        .add(egui::Button::new(RichText::new("Play here").font(semibold(12.0)).color(TEXT)).frame(false))
+                        .on_hover_text(format!("Move what's playing on your other devices to {}", self.device_name))
+                        .clicked();
                 } else {
-                    "Waiting for Soloist.".to_owned()
-                };
-                ui.add(egui::Label::new(RichText::new(hint).small().color(MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new("Waiting for Soloist.").small().color(MUTED)).truncate());
+                }
                 return;
             };
             ui.add(egui::Label::new(RichText::new(&track.title).font(semibold(14.0)).color(TEXT)).truncate())
@@ -708,6 +920,18 @@ impl App {
                     .on_hover_text("Open this track in Spotify");
             }
         });
+        if here {
+            self.soloist_error = None;
+            self.control(Control::Activate);
+        }
+        if let Some(saved) = like {
+            let (icon, tip) = if saved { (Icon::HeartFill, "Remove from Liked Songs") } else { (Icon::Heart, "Save to Liked Songs") };
+            let color = if saved { TEXT } else { MUTED };
+            let b = ui.add(egui::Button::new(self.icon(icon, 15.0).color(color)).frame(false).min_size(vec2(32.0, 32.0)));
+            if b.on_hover_text(tip).clicked() {
+                self.toggle_saved();
+            }
+        }
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -860,8 +1084,9 @@ impl App {
     }
 
     /// A list row: number (or play on hover), title over subtitle, duration at the right.
-    /// Returns true when the user asked to play it (play glyph or double-click).
-    fn row(&self, ui: &mut egui::Ui, r: Row, playable: bool) -> bool {
+    /// Returns whether the user asked to play it (play glyph, or double-click unless the row
+    /// opens on click), and the row's response.
+    fn row(&self, ui: &mut egui::Ui, r: Row, playable: bool) -> (bool, Response) {
         let height = if r.subtitle.is_empty() { 36.0 } else { 50.0 };
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         let hovered = resp.hovered();
@@ -871,7 +1096,7 @@ impl App {
         }
 
         let lead = Rect::from_min_size(rect.min, vec2(40.0, height));
-        let mut play = playable && resp.double_clicked();
+        let mut play = playable && !r.opens && resp.double_clicked();
         if playable && hovered {
             self.paint_icon(&painter, lead.center(), Icon::Play, 12.0, TEXT);
             let on_lead = resp.interact_pointer_pos().is_some_and(|p| lead.contains(p));
@@ -906,10 +1131,52 @@ impl App {
             painter.galley(pos2(sx, sy), sub, MUTED);
         }
         resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, playable, format!("{} {}", r.title, r.subtitle)));
-        if playable {
-            resp.on_hover_text("Double-click, or click the play icon, to play on this device");
+        let resp = match (r.opens, playable) {
+            (true, _) => resp.on_hover_text("Click to open. Click the play icon to play. Right-click for more."),
+            (false, true) => resp.on_hover_text("Double-click, or click the play icon, to play. Right-click for more."),
+            (false, false) => resp,
+        };
+        (play, resp)
+    }
+
+    /// Right-click menu for a row: play, add to queue (tracks only) and open in Spotify.
+    fn row_menu(&self, resp: &Response, uri: &str, can_play: bool) -> Option<RowAction> {
+        let mut action = None;
+        resp.context_menu(|ui| {
+            ui.set_min_width(180.0);
+            if ui.add_enabled(can_play, egui::Button::new(RichText::new("Play").color(TEXT))).clicked() {
+                action = Some(RowAction::Play(uri.to_owned()));
+                ui.close();
+            }
+            if uri.starts_with("spotify:track:")
+                && ui.add_enabled(can_play, egui::Button::new(RichText::new("Add to queue").color(TEXT))).clicked()
+            {
+                action = Some(RowAction::Queue(uri.to_owned()));
+                ui.close();
+            }
+            if let Some(url) = web_url(uri)
+                && ui.button(RichText::new("Open in Spotify").color(TEXT)).clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                ui.close();
+            }
+        });
+        action
+    }
+
+    /// Rows for a list of Web API items, numbered or not. Returns what the user asked for.
+    fn item_rows(&self, ui: &mut egui::Ui, items: &[Item], numbered: bool, can_play: bool) -> Option<RowAction> {
+        let mut action = None;
+        for (i, item) in items.iter().enumerate() {
+            let (play, resp) = self.row(ui, item_row(item, numbered.then_some(i + 1)), can_play);
+            if play {
+                action = Some(RowAction::Play(item.uri.clone()));
+            }
+            if let Some(a) = self.row_menu(&resp, &item.uri, can_play) {
+                action = Some(a);
+            }
         }
-        play
+        action
     }
 
     fn section(&self, ui: &mut egui::Ui, title: &str) {
@@ -963,7 +1230,7 @@ impl App {
         false
     }
 
-    fn queue(&self, ui: &mut egui::Ui) {
+    fn queue(&mut self, ui: &mut egui::Ui) {
         if !self.ready() {
             self.empty(
                 ui,
@@ -977,6 +1244,7 @@ impl App {
             self.empty(ui, "Nothing queued", "Play an album or playlist, or add songs to the queue in Spotify.");
             return;
         }
+        let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let mut section = None;
             for (i, item) in queue.iter().enumerate() {
@@ -990,13 +1258,23 @@ impl App {
                     self.section(ui, title);
                 }
                 let t = &item.track;
-                self.row(
-                    ui,
-                    Row { number: Some(i + 1), title: &t.title, subtitle: &t.artists, explicit: t.explicit, duration_ms: Some(t.duration_ms) },
-                    false,
-                );
+                let row = Row {
+                    number: Some(i + 1),
+                    title: &t.title,
+                    subtitle: &t.artists,
+                    explicit: t.explicit,
+                    duration_ms: Some(t.duration_ms),
+                    opens: false,
+                };
+                let (_, resp) = self.row(ui, row, false);
+                if let Some(a) = self.row_menu(&resp, &t.uri, true) {
+                    action = Some(a);
+                }
             }
         });
+        if let Some(a) = action {
+            self.act(a);
+        }
     }
 
     fn search(&mut self, ui: &mut egui::Ui) {
@@ -1024,6 +1302,9 @@ impl App {
                             .desired_width(w),
                     );
                     submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if std::mem::take(&mut self.focus_search) {
+                        edit.request_focus();
+                    }
                     if self.searching {
                         ui.spinner();
                     }
@@ -1041,7 +1322,7 @@ impl App {
             return;
         };
         let can_play = self.ready();
-        let mut play = None;
+        let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if [&results.tracks, &results.albums, &results.artists, &results.playlists].iter().all(|v| v.is_empty()) {
                 self.empty(ui, &format!("No results for \u{201C}{q}\u{201D}"), "Check the spelling, or try fewer words.");
@@ -1056,20 +1337,22 @@ impl App {
                     continue;
                 }
                 self.section(ui, title);
-                for (i, item) in items.iter().enumerate() {
-                    if self.row(ui, item_row(item, numbered.then_some(i + 1)), can_play) {
-                        play = Some(item.uri.clone());
-                    }
+                if let Some(a) = self.item_rows(ui, items, numbered, can_play) {
+                    action = Some(a);
                 }
             }
         });
-        if let Some(uri) = play {
-            self.play(uri);
+        if let Some(a) = action {
+            self.act(a);
         }
     }
 
     fn playlists_tab(&mut self, ui: &mut egui::Ui) {
         if !self.require_login(ui) {
+            return;
+        }
+        if self.open.is_some() {
+            self.playlist_page(ui);
             return;
         }
         if self.playlists.is_none() && !self.loading_playlists && self.web_error.is_none() {
@@ -1092,16 +1375,113 @@ impl App {
             return;
         }
         let can_play = self.ready();
-        let mut play = None;
+        let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for item in items {
-                if self.row(ui, item_row(item, None), can_play) {
-                    play = Some(item.uri.clone());
+            for (i, item) in items.iter().enumerate() {
+                let (play, resp) = self.row(ui, Row { opens: true, ..item_row(item, None) }, can_play);
+                if play {
+                    action = Some(RowAction::Play(item.uri.clone()));
+                } else if resp.clicked() {
+                    action = Some(RowAction::Open(i));
+                }
+                if let Some(a) = self.row_menu(&resp, &item.uri, can_play) {
+                    action = Some(a);
                 }
             }
         });
-        if let Some(uri) = play {
-            self.play(uri);
+        if let Some(a) = action {
+            self.act(a);
+        }
+    }
+
+    /// One playlist's songs, opened from the Playlists tab.
+    fn playlist_page(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &self.open else { return };
+        let back = ui
+            .add(egui::Button::new(RichText::new("\u{2190}  Your playlists").small().color(MUTED)).frame(false))
+            .on_hover_text("Back (Esc)")
+            .clicked();
+        ui.add_space(4.0);
+        let can_play = self.ready();
+        let summary = match open.total {
+            Some(n) => format!("{} · {n} songs", open.item.detail.split(" · ").next().unwrap_or_default()),
+            None => open.item.detail.clone(),
+        };
+        let (refresh, all) = self.list_header(ui, Some(can_play), &open.item.name, &summary, open.loading);
+        let mut action = all.then(|| RowAction::Play(open.item.uri.clone()));
+        let mut more = false;
+        if let Some(e) = &open.failed {
+            self.empty(
+                ui,
+                "Spotify won't list these songs",
+                "It shares the songs of playlists you own. You can still play this one with the play button.",
+            );
+            ui.vertical_centered(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).small().color(MUTED));
+            });
+        } else if open.total == Some(0) {
+            self.empty(ui, "This playlist is empty", "Songs added in Spotify show up here.");
+        } else {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some(a) = self.item_rows(ui, &open.tracks, true, can_play) {
+                    action = Some(a);
+                }
+                if open.total.is_some_and(|t| open.next < t) {
+                    ui.add_space(12.0);
+                    ui.vertical_centered(|ui| {
+                        more = ui.add_enabled_ui(!open.loading, |ui| pill(ui, "Load more", false)).inner.clicked();
+                    });
+                    ui.add_space(12.0);
+                }
+            });
+        }
+        if back {
+            self.open = None;
+            return;
+        }
+        if let Some(o) = self.open.as_mut()
+            && (refresh || more)
+        {
+            o.loading = true;
+            o.failed = None;
+            let offset = if refresh { 0 } else { o.next };
+            let _ = self.web.send(WebCmd::LoadPlaylist { uri: o.item.uri.clone(), offset });
+        }
+        if let Some(a) = action {
+            self.act(a);
+        }
+    }
+
+    fn recent_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.require_login(ui) {
+            return;
+        }
+        if self.recent.is_none() && !self.loading_recent && self.web_error.is_none() {
+            self.loading_recent = true;
+            let _ = self.web.send(WebCmd::LoadRecent);
+        }
+        let summary = match &self.recent {
+            Some(r) if !r.is_empty() => "Your last 50 plays, newest first".to_owned(),
+            _ => String::new(),
+        };
+        if self.list_header(ui, None, "Recently played", &summary, self.loading_recent).0 {
+            self.web_error = None;
+            self.loading_recent = true;
+            let _ = self.web.send(WebCmd::LoadRecent);
+        }
+        let Some(items) = &self.recent else { return };
+        if items.is_empty() {
+            self.empty(ui, "Nothing played yet", "Songs you play on any device show up here.");
+            return;
+        }
+        let can_play = self.ready();
+        let mut action = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            action = self.item_rows(ui, items, true, can_play);
+        });
+        if let Some(a) = action {
+            self.act(a);
         }
     }
 
@@ -1138,12 +1518,9 @@ impl App {
             self.empty(ui, "No liked songs yet", "Songs you like in Spotify show up here.");
         }
         let mut more = false;
+        let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (i, item) in self.liked.iter().enumerate() {
-                if self.row(ui, item_row(item, Some(i + 1)), can_play) {
-                    play = Some(item.uri.clone());
-                }
-            }
+            action = self.item_rows(ui, &self.liked, true, can_play);
             if self.liked_total.is_some_and(|t| self.liked_next < t) {
                 ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
@@ -1158,6 +1535,9 @@ impl App {
         }
         if let Some(uri) = play {
             self.play(uri);
+        }
+        if let Some(a) = action {
+            self.act(a);
         }
     }
 
@@ -1193,10 +1573,142 @@ impl App {
         self.soloist_error = None;
         self.control(Control::PlayUri(uri));
     }
+
+    /// App-wide keys, skipped while typing in a text field.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // Space and arrows belong to a focused button or slider.
+        let free = ctx.memory(|m| m.focused().is_none());
+        let ctrl = Modifiers::COMMAND;
+        let on_page = self.tab == Tab::Playlists && self.open.is_some() && !self.mini;
+        let mut tab = None;
+        let (mut play, mut next, mut prev, mut seek, mut volume) = (false, false, false, 0.0, 0.0);
+        let (mut search, mut mini, mut back) = (false, false, false);
+        ctx.input_mut(|i| {
+            for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].into_iter().enumerate() {
+                if i.consume_key(ctrl, key) {
+                    tab = Some(TABS[n].0);
+                }
+            }
+            search = i.consume_key(ctrl, Key::F);
+            mini = i.consume_key(ctrl, Key::M);
+            next = i.consume_key(ctrl, Key::ArrowRight);
+            prev = i.consume_key(ctrl, Key::ArrowLeft);
+            if i.consume_key(ctrl, Key::ArrowUp) {
+                volume = 5.0;
+            }
+            if i.consume_key(ctrl, Key::ArrowDown) {
+                volume = -5.0;
+            }
+            // Esc is Back only on a playlist page; elsewhere it stays with menus and popups.
+            back = on_page && i.consume_key(Modifiers::NONE, Key::Escape);
+            if free {
+                play = i.consume_key(Modifiers::NONE, Key::Space);
+                if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                    seek = 5000.0;
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                    seek = -5000.0;
+                }
+            }
+        });
+        if let Some(t) = tab {
+            self.set_mini(ctx, false);
+            self.select_tab(t);
+        }
+        if search {
+            self.set_mini(ctx, false);
+            self.tab = Tab::Search;
+            self.focus_search = true;
+        }
+        if mini {
+            self.set_mini(ctx, !self.mini);
+        }
+        if back {
+            self.open = None;
+        }
+        let p = &self.player;
+        if play && p.can(if p.playing() { "pause" } else { "play" }) {
+            self.control(if p.playing() { Control::Pause } else { Control::Play });
+        }
+        if next && p.can("skip_next") {
+            self.control(Control::Next);
+        }
+        if prev && p.can("skip_prev") {
+            self.control(Control::Previous);
+        }
+        if volume != 0.0 && self.ready() {
+            let v = (p.volume + volume).clamp(0.0, 100.0);
+            self.player.volume = v;
+            self.control(Control::Volume(v.round() as u8));
+        }
+        let p = &self.player;
+        if seek != 0.0 && p.can("seek") {
+            let duration = p.track.as_ref().map_or(0.0, |t| t.duration_ms);
+            let ms = (p.position.now_ms(duration) + seek).clamp(0.0, duration);
+            self.control(Control::Seek(ms as u64));
+            self.player.position = Position { position_ms: ms, timestamp_ms: now_ms(), speed: self.player.position.speed };
+        }
+    }
+
+    /// The mini player is a small always-on-top window with just the player.
+    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
+        use egui::ViewportCommand as V;
+        if self.mini == on {
+            return;
+        }
+        self.mini = on;
+        if on {
+            self.full_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            ctx.send_viewport_cmd(V::MinInnerSize(MINI_SIZE));
+            ctx.send_viewport_cmd(V::InnerSize(MINI_SIZE));
+            ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        } else {
+            ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(V::MinInnerSize(vec2(560.0, 420.0)));
+            ctx.send_viewport_cmd(V::InnerSize(self.full_size.unwrap_or(vec2(720.0, 560.0)).max(vec2(560.0, 420.0))));
+        }
+    }
+
+    /// Track, controls and attribution in a strip.
+    fn mini_player(&mut self, ui: &mut egui::Ui) {
+        let full = ui.available_rect_before_wrap();
+        let side = 128.0;
+        let top = Rect::from_min_size(full.min, vec2(full.width(), ART_SIZE));
+        let info = Rect::from_min_max(top.min, pos2(top.right() - side, top.bottom()));
+        ui.scope_builder(UiBuilder::new().max_rect(info).layout(Layout::left_to_right(Align::Center)), |ui| {
+            self.track_info(ui)
+        });
+        // Back to the full window at the top right, the logo under it.
+        let expand = Rect::from_min_size(pos2(top.right() - 32.0, top.top() - 4.0), vec2(32.0, 28.0));
+        let mut leave = false;
+        ui.scope_builder(UiBuilder::new().max_rect(expand), |ui| {
+            leave = self.icon_button(ui, Icon::Expand, 13.0, true, "Full window (Ctrl+M)").clicked();
+        });
+        if self.player.track.is_some()
+            && let Some(logo) = self.logo(ui.ctx())
+        {
+            let s = logo.resolution_vec2();
+            let size = vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT);
+            let rect = Rect::from_min_size(pos2(top.right() - size.x, top.bottom() - size.y), size);
+            ui.put(rect, egui::Image::from_texture(&logo).fit_to_exact_size(size)).on_hover_text("Content provided by Spotify");
+        }
+        let rest = Rect::from_min_max(pos2(full.left(), top.bottom() + 8.0), full.max);
+        ui.scope_builder(UiBuilder::new().max_rect(rest).layout(Layout::top_down(Align::Center)), |ui| {
+            self.controls(ui);
+            self.progress(ui);
+        });
+        if leave {
+            self.set_mini(ui.ctx(), false);
+        }
+    }
 }
 
 fn item_row(item: &Item, number: Option<usize>) -> Row<'_> {
-    Row { number, title: &item.name, subtitle: &item.detail, explicit: item.explicit, duration_ms: item.duration_ms }
+    Row { number, title: &item.name, subtitle: &item.detail, explicit: item.explicit, duration_ms: item.duration_ms, opens: false }
 }
 
 /// A pill tab: white with black text when selected, dark grey otherwise.
@@ -1339,6 +1851,22 @@ impl eframe::App for App {
         while let Ok(event) = self.events.try_recv() {
             self.apply(event, &ctx);
         }
+        // Started by Windows at sign-in: go to the tray once the window exists.
+        self.frames = self.frames.saturating_add(1);
+        if self.start_hidden && self.frames == 3 && crate::tray::READY.load(std::sync::atomic::Ordering::Acquire) {
+            crate::tray::hide_main();
+        }
+        if self.frames < 3 {
+            ctx.request_repaint();
+        }
+        crate::taskbar::update(self.player.playing(), self.ready());
+        self.shortcuts(&ctx);
+        if self.mini {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 12)))
+                .show(ui, |ui| self.mini_player(ui));
+            return;
+        }
 
         egui::Panel::top("header")
             .frame(Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 16, top: 12, bottom: 12 }))
@@ -1362,6 +1890,7 @@ impl eframe::App for App {
                 Tab::Search => self.search(ui),
                 Tab::Playlists => self.playlists_tab(ui),
                 Tab::Liked => self.liked_tab(ui),
+                Tab::Recent => self.recent_tab(ui),
             });
     }
 }
