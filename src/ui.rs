@@ -534,6 +534,9 @@ impl App {
                     self.open = None;
                 }
                 self.saved = None;
+                if let Account::LoggedIn { name, .. } = &a {
+                    self.fonts.cover(ctx, name);
+                }
                 self.account = a;
                 if logged_in {
                     self.check_saved();
@@ -1273,6 +1276,8 @@ impl App {
     fn item_rows(&self, ui: &mut egui::Ui, items: &[Item], numbered: bool, can_play: bool) -> Option<RowAction> {
         let mut action = None;
         for (i, item) in items.iter().enumerate() {
+            // Files on the user's own disk are listed, but Soloist can't stream them.
+            let can_play = can_play && !item.uri.starts_with("spotify:local:");
             let (play, resp) = self.row(ui, item_row(item, numbered.then_some(i + 1)), can_play);
             if play {
                 action = Some(RowAction::Play(item.uri.clone()));
@@ -1417,6 +1422,9 @@ impl App {
                             .text_color(TEXT)
                             .desired_width(w),
                     );
+                    if edit.changed() {
+                        self.fonts.cover(ui.ctx(), &self.query);
+                    }
                     submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if std::mem::take(&mut self.focus_search) {
                         edit.request_focus();
