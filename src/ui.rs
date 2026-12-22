@@ -335,6 +335,7 @@ pub struct App {
     saved: Option<(String, bool)>,
     mini: bool,
     full_size: Option<Vec2>,
+    was_maximized: bool,
     focus_search: bool,
     autostart: bool,
     /// A newer release: (version, page URL).
@@ -439,6 +440,7 @@ impl App {
             saved: None,
             mini: false,
             full_size: None,
+            was_maximized: false,
             focus_search: false,
             autostart: crate::autostart::enabled(),
             update: None,
@@ -1796,7 +1798,14 @@ impl App {
         }
         self.mini = on;
         if on {
-            self.full_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            self.was_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if self.was_maximized {
+                // A maximized window ignores size changes.
+                ctx.send_viewport_cmd(V::Maximized(false));
+                self.full_size = None;
+            } else {
+                self.full_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            }
             ctx.send_viewport_cmd(V::MinInnerSize(MINI_SIZE));
             ctx.send_viewport_cmd(V::InnerSize(MINI_SIZE));
             ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::AlwaysOnTop));
@@ -1804,6 +1813,9 @@ impl App {
             ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::Normal));
             ctx.send_viewport_cmd(V::MinInnerSize(vec2(560.0, 420.0)));
             ctx.send_viewport_cmd(V::InnerSize(self.full_size.unwrap_or(vec2(720.0, 560.0)).max(vec2(560.0, 420.0))));
+            if self.was_maximized {
+                ctx.send_viewport_cmd(V::Maximized(true));
+            }
         }
     }
 
