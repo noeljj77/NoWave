@@ -74,7 +74,7 @@ pub async fn run(
                         }
                     }
                     tracing::info!("Soloist socket closed");
-                    notify.send(Event::Socket(false));
+                    super::socket_down(&notify);
                 }
                 Err(e) => tracing::debug!(%e, "Soloist socket connect failed"),
             }

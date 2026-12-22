@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const BUILD_EXPIRED: i32 = 10;
+const EXTERNAL_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Proc {
@@ -104,6 +105,7 @@ pub fn spawn(
 
 struct Running {
     child: Option<Child>, // None when attached to a Soloist NoWave didn't start
+    pid: u32,
     socket: JoinHandle<()>,
     controls: mpsc::UnboundedSender<Control>,
     last_line: Arc<Mutex<String>>,
@@ -128,12 +130,11 @@ async fn supervise(
                     break;
                 }
             },
-            status = wait_child(&mut running) => {
-                let r = running.take().expect("child was running");
-                r.socket.abort();
-                n.send(Event::Socket(false));
-                let last = r.last_line.lock().unwrap().clone();
-                let proc = classify_exit(status, &last);
+            proc = wait_exit(&mut running) => {
+                if let Some(r) = running.take() {
+                    r.socket.abort();
+                }
+                socket_down(&n);
                 tracing::warn!(?proc, "Soloist exited");
                 n.send(Event::Proc(proc));
             }
@@ -141,11 +142,29 @@ async fn supervise(
     }
 }
 
-async fn wait_child(running: &mut Option<Running>) -> std::io::Result<ExitStatus> {
-    match running.as_mut().and_then(|r| r.child.as_mut()) {
-        Some(child) => child.wait().await,
-        None => std::future::pending().await,
+/// Waits until Soloist exits and says how it ended.
+async fn wait_exit(running: &mut Option<Running>) -> Proc {
+    let Some(r) = running else { return std::future::pending().await };
+    if let Some(child) = &mut r.child {
+        let status = child.wait().await;
+        // Its last output, usually the reason, may still be on its way through the pipe.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let last = r.last_line.lock().unwrap().clone();
+        return classify_exit(status, &last);
     }
+    // A Soloist NoWave didn't start: check now and then that it's still there.
+    loop {
+        tokio::time::sleep(EXTERNAL_CHECK).await;
+        if !process::find_running().contains(&r.pid) {
+            return Proc::NotRunning;
+        }
+    }
+}
+
+/// Tells the UI the connection is gone; nothing is playing as far as NoWave knows.
+fn socket_down(n: &Notifier) {
+    PLAYING.store(false, std::sync::atomic::Ordering::Relaxed);
+    n.send(Event::Socket(false));
 }
 
 fn classify_exit(status: std::io::Result<ExitStatus>, last_line: &str) -> Proc {
@@ -172,7 +191,7 @@ async fn start(cfg: &SoloistConfig, images: &Arc<ImageCache>, n: &Notifier) -> O
         if cfg.data_dir.join("ws.port").exists() {
             n.send(Event::Proc(Proc::Running { pid, external: true }));
             let (socket, controls) = socket();
-            return Some(Running { child: None, socket, controls, last_line: Default::default() });
+            return Some(Running { child: None, pid, socket, controls, last_line: Default::default() });
         }
         n.send(Event::Proc(Proc::Failed(format!(
             "Soloist is already running outside NoWave (PID {pid}) without a WebSocket NoWave can use. \
@@ -188,7 +207,7 @@ async fn start(cfg: &SoloistConfig, images: &Arc<ImageCache>, n: &Notifier) -> O
             tracing::info!(pid, "Soloist started");
             n.send(Event::Proc(Proc::Running { pid, external: false }));
             let (socket, controls) = socket();
-            Some(Running { child: Some(child), socket, controls, last_line })
+            Some(Running { child: Some(child), pid, socket, controls, last_line })
         }
         Err(msg) => {
             tracing::error!("{msg}");
@@ -243,9 +262,12 @@ async fn forward_output(
     key: Arc<String>,
     last_line: Arc<Mutex<String>>,
 ) {
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line = line.replace(key.as_str(), "***");
+    let mut stream = BufReader::new(stream);
+    let mut bytes = Vec::new();
+    // Read bytes, not text: stopping at a line that isn't UTF-8 would close Soloist's output.
+    while stream.read_until(b'\n', &mut bytes).await.is_ok_and(|n| n > 0) {
+        let line = String::from_utf8_lossy(&bytes).trim_end().replace(key.as_str(), "***");
+        bytes.clear();
         tracing::info!(target: "soloist", "{line}");
         if !line.trim().is_empty() {
             *last_line.lock().unwrap() = line;
@@ -255,7 +277,7 @@ async fn forward_output(
 
 async fn stop(r: Running, cfg: &SoloistConfig, n: &Notifier) {
     r.socket.abort();
-    n.send(Event::Socket(false));
+    socket_down(n);
     let Some(mut child) = r.child else {
         n.send(Event::Proc(Proc::NotRunning)); // detached from an external Soloist; leave it running
         return;
@@ -278,4 +300,17 @@ async fn stop(r: Running, cfg: &SoloistConfig, n: &Notifier) {
     process::restore_ctrl_c();
     tracing::info!(?status, "Soloist stopped");
     n.send(Event::Proc(Proc::NotRunning));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_survives_bad_utf8_and_hides_the_key() {
+        let last = Arc::new(Mutex::new(String::new()));
+        let out: &[u8] = b"caf\xE9\r\nkey is s3cret\r\n\r\n";
+        forward_output(out, Arc::new("s3cret".into()), last.clone()).await;
+        assert_eq!(*last.lock().unwrap(), "key is ***");
+    }
 }
