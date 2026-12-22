@@ -208,7 +208,7 @@ impl Fonts {
             std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok().map(egui::FontData::from_owned)
         });
         font.as_ref()
-            .and_then(|d| skrifa::FontRef::from_index(d.font.as_ref(), index).ok())
+            .and_then(|d| skrifa::FontRef::from_index((*d.font).as_ref(), index).ok())
             .is_some_and(|f| f.charmap().map(c).is_some())
     }
 }
