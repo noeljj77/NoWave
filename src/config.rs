@@ -31,7 +31,7 @@ pub struct CacheConfig {
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        Self { image_dir: r"F:\Tools\NoWave\image-cache".into() }
+        Self { image_dir: app_data("image-cache") }
     }
 }
 
@@ -47,11 +47,32 @@ pub struct SoloistConfig {
 impl Default for SoloistConfig {
     fn default() -> Self {
         Self {
-            path: r"F:\Tools\soloist\soloist.exe".into(),
-            device_name: "Noel Laptop".into(),
-            data_dir: r"F:\Tools\NoWave\soloist-data".into(),
-            cache_dir: r"F:\Tools\NoWave\soloist-cache".into(),
+            path: app_data("soloist.exe"),
+            device_name: "NoWave".into(),
+            data_dir: app_data("soloist-data"),
+            cache_dir: app_data("soloist-cache"),
         }
+    }
+}
+
+/// A path in NoWave's own folder, %LOCALAPPDATA%\NoWave.
+fn app_data(name: &str) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+    base.join("NoWave").join(name)
+}
+
+/// Text from a file saved as UTF-8 or UTF-16, with or without a byte-order mark (Notepad and
+/// PowerShell can write any of these).
+fn decode(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|&b| unit(b)).collect();
+        String::from_utf16(&units).map_err(|e| e.to_string())
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).map_err(|e| e.to_string()),
+        _ => String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string()),
     }
 }
 
@@ -65,8 +86,12 @@ pub fn load() -> (Config, Option<String>) {
         .chain(std::iter::once(PathBuf::from("config.toml")));
 
     for path in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        return match toml::from_str(&text) {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return (Config::default(), Some(format!("Can't read {}, using defaults: {e}", path.display()))),
+        };
+        return match decode(&bytes).and_then(|text| toml::from_str(&text).map_err(|e| e.to_string())) {
             Ok(cfg) => {
                 tracing::info!(path = %path.display(), "loaded config");
                 (cfg, None)
@@ -94,5 +119,22 @@ mod tests {
         assert_eq!(cfg.soloist.path, SoloistConfig::default().path);
         assert_eq!(cfg.spotify.client_id().as_deref(), Some("x"));
         assert_eq!(Config::default().spotify.client_id(), None);
+    }
+
+    #[test]
+    fn example_config_is_valid_and_matches_the_defaults() {
+        let cfg: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(cfg.spotify.client_id(), None);
+        assert_eq!(cfg.soloist.device_name, SoloistConfig::default().device_name);
+        assert_eq!(cfg.soloist.path, SoloistConfig::default().path);
+    }
+
+    #[test]
+    fn decodes_what_windows_editors_save() {
+        let utf16: Vec<u8> = "\u{FEFF}a = 1".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode(&utf16).unwrap(), "a = 1");
+        assert_eq!(decode(b"\xEF\xBB\xBFa = 1").unwrap(), "a = 1");
+        assert_eq!(decode(b"a = 1").unwrap(), "a = 1");
+        assert!(decode(b"\xFF").is_err());
     }
 }

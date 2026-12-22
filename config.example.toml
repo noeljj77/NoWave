@@ -2,16 +2,17 @@
 # and fill in your values. config.toml is ignored by git.
 
 [spotify]
-# Client ID of your app in the Spotify Developer Dashboard (used from milestone 4).
+# Client ID of your app in the Spotify Developer Dashboard.
 client_id = "your-client-id-here"
 
 [soloist]
-# All values below are optional; these are the defaults.
-path = 'F:\Tools\soloist\soloist.exe'
-device_name = "Noel Laptop"
-data_dir = 'F:\Tools\NoWave\soloist-data'
-cache_dir = 'F:\Tools\NoWave\soloist-cache'
+# Everything below is optional. Remove the # to change a value; use single quotes for paths.
+# The defaults are in %LOCALAPPDATA%\NoWave, for example C:\Users\you\AppData\Local\NoWave.
+# path = 'D:\Tools\soloist\soloist.exe'
+# device_name = "NoWave"
+# data_dir = 'D:\NoWave\soloist-data'
+# cache_dir = 'D:\NoWave\soloist-cache'
 
 [cache]
 # Album-art cache, capped at 100 MB.
-image_dir = 'F:\Tools\NoWave\image-cache'
+# image_dir = 'D:\NoWave\image-cache'

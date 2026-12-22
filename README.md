@@ -54,11 +54,11 @@
   Spotify.
 - **Mini player:** a small always-on-top strip with the track and controls (Ctrl+M).
 - **Keyboard shortcuts** for playback, seeking, volume, search and tabs.
-- **Stays out of the way:** closing hides NoWave to the tray. The keyboard media keys and the
-  taskbar thumbnail's previous, play/pause and next buttons work while it's hidden. It can start
-  with Windows, straight into the tray.
+- **Stays out of the way:** closing hides NoWave to the tray. The keyboard media keys work
+  while it's hidden, and the taskbar thumbnail has previous, play/pause and next buttons while
+  it's open or minimized. It can start with Windows, straight into the tray.
 - **Update check:** a dot on the menu button when a newer release is out.
-- **Light on resources:** about 7 MB on disk. The UI repaints only when something changes, so it
+- **Light on resources:** about 12 MB on disk. The UI repaints only when something changes, so it
   uses almost no CPU while idle.
 
 ## How it works
@@ -87,7 +87,8 @@ You need **Spotify Premium**, which Soloist requires.
 
 2. **Get Soloist.** Download `soloist_release_windows_x86_64.zip` from the
    [Soloist downloads page](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates)
-   and extract it, for example to `F:\Tools\soloist\`. Builds expire after 90 days. NoWave then
+   and put `soloist.exe` in `%LOCALAPPDATA%\NoWave`, or anywhere else if you set its `path` in
+   `config.toml` (step 5). Builds expire after 90 days. NoWave then
    shows **Build expired**, and you replace `soloist.exe` with a new build.
 
 3. **Set the Soloist API key.** Store it in a Windows *user* environment variable named
@@ -158,12 +159,12 @@ NoWave and attaches `NoWave-<version>-windows-x64.zip` to the release.
 
 - If a Soloist process is already running, NoWave doesn't start a second one. It connects if that
   process uses NoWave's data folder with the WebSocket enabled. Otherwise it asks you to close it.
-- Album art is cached in `F:\Tools\NoWave\image-cache` (configurable), capped at 100 MB. The
+- Album art is cached in `%LOCALAPPDATA%\NoWave\image-cache` (configurable), capped at 100 MB. The
   least recently shown covers are removed first.
 - Titles in other scripts, such as Malayalam, Hindi, Korean and Japanese, and emoji and symbols
   use the first Windows font that has them. Each font loads only when a title first needs it.
 - **Start with Windows** adds a `NoWave` entry under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that starts NoWave with `--hidden`.
-- The update check asks GitHub for the latest NoWave release once at startup. Nothing else is
-  sent.
+- The update check asks GitHub for the latest NoWave release at startup, and tries again a few
+  times if GitHub can't be reached. Nothing else is sent.
 - If NoWave crashes, Windows ends Soloist along with it.
