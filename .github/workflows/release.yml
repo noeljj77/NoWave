@@ -16,10 +16,18 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@v7
+      - name: Match the tag to the app version
+        if: github.event_name == 'release'
+        shell: pwsh
+        run: |
+          $version = $env:TAG.TrimStart('v')
+          if ((Get-Content Cargo.toml -Raw) -notmatch "(?m)^version = `"$([regex]::Escape($version))`"") { throw "Cargo.toml isn't at $version" }
+          if (([regex]::Matches((Get-Content assets/nowave.rc -Raw), "`"$([regex]::Escape($version))`"")).Count -ne 2) { throw "assets/nowave.rc isn't at $version" }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Test
+        shell: bash
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
