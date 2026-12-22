@@ -10,9 +10,11 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
+/// How long a --hidden start waits for the tray icon before the window just stays.
+const TRAY_WAIT: Duration = Duration::from_secs(20);
 const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const ART_SIZE: f32 = 56.0;
@@ -335,6 +337,7 @@ pub struct App {
     update: Option<(String, String)>,
     /// Hide to the tray once the first frames are drawn (started with --hidden).
     start_hidden: bool,
+    started: Instant,
     frames: u32,
     device_name: String,
     config_warning: Option<String>,
@@ -436,6 +439,7 @@ impl App {
             autostart: crate::autostart::enabled(),
             update: None,
             start_hidden,
+            started: Instant::now(),
             frames: 0,
             device_name: cfg.soloist.device_name.clone(),
             config_warning,
@@ -1937,6 +1941,15 @@ fn fmt_time(ms: f64) -> String {
 }
 
 impl eframe::App for App {
+    /// Runs before every frame, and on its own while the window is hidden or minimized, so the
+    /// playback state and the taskbar buttons stay current.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(event) = self.events.try_recv() {
+            self.apply(event, ctx);
+        }
+        crate::taskbar::update(self.player.playing(), self.ready());
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Close-to-tray: the window hides and only the tray's Quit exits.
@@ -1947,18 +1960,20 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::tray::hide_main();
         }
-        while let Ok(event) = self.events.try_recv() {
-            self.apply(event, &ctx);
-        }
         // Started by Windows at sign-in: go to the tray once the window exists.
         self.frames = self.frames.saturating_add(1);
-        if self.start_hidden && self.frames == 3 && crate::tray::READY.load(std::sync::atomic::Ordering::Acquire) {
-            crate::tray::hide_main();
-        }
         if self.frames < 3 {
             ctx.request_repaint();
+        } else if self.start_hidden {
+            if crate::tray::READY.load(std::sync::atomic::Ordering::Acquire) {
+                self.start_hidden = false;
+                crate::tray::hide_main();
+            } else if self.started.elapsed() < TRAY_WAIT {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else {
+                self.start_hidden = false;
+            }
         }
-        crate::taskbar::update(self.player.playing(), self.ready());
         self.shortcuts(&ctx);
         if self.mini {
             egui::CentralPanel::default()

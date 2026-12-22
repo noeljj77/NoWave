@@ -216,7 +216,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DESTROY => PostQuitMessage(0),
             // Explorer restarted: the icon must be added again.
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-                add_icon(hwnd);
+                READY.store(add_icon(hwnd), Ordering::Release);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
