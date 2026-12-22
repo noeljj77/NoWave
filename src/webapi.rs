@@ -77,7 +77,21 @@ pub enum WebEvent {
     Saved { uri: String, saved: bool, changed: bool },
     /// A newer NoWave release is out: version and release page.
     Update { version: String, url: String },
-    Error(String),
+    /// Something failed; `refused` when Spotify won't share the item, as opposed to a passing problem.
+    Error { source: Source, message: String, refused: bool },
+}
+
+/// What a request was for, so its error reaches the right view.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    Account,
+    Search,
+    Playlists,
+    Liked,
+    Recent,
+    Playlist(String),
+    /// A heart click: the track and the state it asked for.
+    Save { uri: String, saved: bool },
 }
 
 /// One playable search result.
@@ -102,6 +116,8 @@ pub struct SearchResults {
 enum ApiError {
     NeedLogin,
     RateLimited(u64),
+    /// Spotify won't share this item (403 or 404).
+    Refused(String),
     Other(String),
 }
 
@@ -111,7 +127,7 @@ impl ApiError {
         match self {
             ApiError::NeedLogin => AuthError::NeedLogin.to_string(),
             ApiError::RateLimited(secs) => format!("Spotify is rate limiting requests. Try again in {secs} s."),
-            ApiError::Other(m) => m,
+            ApiError::Refused(m) | ApiError::Other(m) => m,
         }
     }
 }
@@ -218,7 +234,7 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
                     }
                     Some(Err(e)) => {
                         send(WebEvent::Account(Account::LoggedOut));
-                        send(WebEvent::Error(e.to_string()));
+                        send(WebEvent::Error { source: Source::Account, message: e.to_string(), refused: false });
                     }
                     None => send(WebEvent::Account(Account::LoggedOut)),
                 }
@@ -232,33 +248,33 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
             }
             WebCmd::Search(query) => match api.search(&query).await {
                 Ok(results) => send(WebEvent::Results { query, results }),
-                Err(e) => api.report(e, &n),
+                Err(e) => api.report(e, Source::Search, &n),
             },
             WebCmd::LoadPlaylists => match api.playlists().await {
                 Ok(items) => send(WebEvent::Playlists(items)),
-                Err(e) => api.report(e, &n),
+                Err(e) => api.report(e, Source::Playlists, &n),
             },
             WebCmd::LoadLiked(offset) => match api.liked(offset).await {
                 Ok((items, next, total)) => send(WebEvent::Liked { offset, next, items, total }),
-                Err(e) => api.report(e, &n),
+                Err(e) => api.report(e, Source::Liked, &n),
             },
             WebCmd::LoadRecent => match api.recent().await {
                 Ok(items) => send(WebEvent::Recent(items)),
-                Err(e) => api.report(e, &n),
+                Err(e) => api.report(e, Source::Recent, &n),
             },
             WebCmd::LoadPlaylist { uri, offset } => match api.playlist(&uri, offset).await {
                 Ok((items, next, total)) => send(WebEvent::PlaylistTracks { uri, offset, next, items, total }),
-                Err(e) => api.report(e, &n),
+                Err(e) => api.report(e, Source::Playlist(uri), &n),
             },
             WebCmd::CheckSaved(uri) => match api.is_saved(&uri).await {
                 Ok(saved) => send(WebEvent::Saved { uri, saved, changed: false }),
                 // A check is background work: stay quiet unless the login itself is gone.
-                Err(ApiError::NeedLogin) => api.report(ApiError::NeedLogin, &n),
+                Err(ApiError::NeedLogin) => api.report(ApiError::NeedLogin, Source::Account, &n),
                 Err(e) => tracing::debug!(?e, "saved check failed"),
             },
             WebCmd::Save { uri, saved } => match api.set_saved(&uri, saved).await {
                 Ok(()) => send(WebEvent::Saved { uri, saved, changed: true }),
-                Err(e) => api.report(e, &n),
+                Err(e) => api.report(e, Source::Save { uri, saved }, &n),
             },
         }
     }
@@ -288,7 +304,7 @@ impl WebApi {
                     return false;
                 }
                 Err(AuthError::NeedLogin) => {
-                    self.report(ApiError::NeedLogin, n);
+                    self.report(ApiError::NeedLogin, Source::Account, n);
                     return false;
                 }
                 Err(AuthError::Other(m)) => {
@@ -310,7 +326,7 @@ impl WebApi {
                 false
             }
             Err(ApiError::NeedLogin) => {
-                self.report(ApiError::NeedLogin, n);
+                self.report(ApiError::NeedLogin, Source::Account, n);
                 false
             }
             Err(e) => {
@@ -322,14 +338,15 @@ impl WebApi {
         }
     }
 
-    fn report(&mut self, e: ApiError, n: &Notifier) {
+    fn report(&mut self, e: ApiError, source: Source, n: &Notifier) {
+        let refused = matches!(e, ApiError::Refused(_));
         if matches!(e, ApiError::NeedLogin) {
             self.tokens = None;
             n.send(Event::Web(WebEvent::Account(Account::LoggedOut)));
         }
         let msg = e.message();
         tracing::warn!("{msg}");
-        n.send(Event::Web(WebEvent::Error(msg)));
+        n.send(Event::Web(WebEvent::Error { source, message: msg, refused }));
     }
 
     async fn search(&mut self, query: &str) -> Result<SearchResults, ApiError> {
@@ -436,7 +453,8 @@ impl WebApi {
                     if status == 403 && message.to_lowercase().contains("scope") {
                         return Err(ApiError::Other(NEEDS_RELOGIN.into()));
                     }
-                    return Err(ApiError::Other(format!("Spotify returned {status}: {message}")));
+                    let message = format!("Spotify returned {status}: {message}");
+                    return Err(if matches!(status, 403 | 404) { ApiError::Refused(message) } else { ApiError::Other(message) });
                 }
             }
         }

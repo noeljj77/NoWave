@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::soloist::model::{Control, Options, Position, QueueItem, Repeat, Source, Status, Track, web_url};
 use crate::soloist::{Cmd, Event, PlayerEvent, Proc};
-use crate::webapi::{Account, Item, SearchResults, WebCmd, WebEvent};
+use crate::webapi::{self, Account, Item, SearchResults, WebCmd, WebEvent};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Layout, Margin, Rect, Response,
@@ -296,8 +296,8 @@ struct OpenList {
     next: u32,
     total: Option<u32>,
     loading: bool,
-    /// Spotify refused to list its songs.
-    failed: Option<String>,
+    /// Why the last request failed, and whether Spotify refuses to list the songs at all.
+    failed: Option<(String, bool)>,
 }
 
 pub struct App {
@@ -309,6 +309,8 @@ pub struct App {
     query: String,
     results: Option<(String, SearchResults)>,
     searching: bool,
+    /// The search sent most recently.
+    last_search: String,
     web_error: Option<String>,
     soloist_error: Option<String>,
     /// None until loaded; cleared on logout.
@@ -415,6 +417,7 @@ impl App {
             query: String::new(),
             results: None,
             searching: false,
+            last_search: String::new(),
             web_error: None,
             soloist_error: None,
             playlists: None,
@@ -511,6 +514,10 @@ impl App {
             Event::Web(WebEvent::Account(a)) => {
                 let logged_in = matches!(a, Account::LoggedIn { .. });
                 if !logged_in {
+                    self.searching = false;
+                    self.loading_playlists = false;
+                    self.loading_liked = false;
+                    self.loading_recent = false;
                     self.results = None;
                     self.playlists = None;
                     self.liked.clear();
@@ -547,12 +554,10 @@ impl App {
             }
             Event::Web(WebEvent::Saved { uri, saved, changed }) => {
                 if self.player.track.as_ref().is_some_and(|t| t.uri == uri) {
-                    self.saved = Some((uri, saved));
+                    self.saved = Some((uri.clone(), saved));
                 }
-                // Keep Liked Songs in step once it has been loaded.
-                if changed && self.liked_total.is_some() && !self.loading_liked {
-                    self.loading_liked = true;
-                    let _ = self.web.send(WebCmd::LoadLiked(0));
+                if changed {
+                    self.update_liked(&uri, saved);
                 }
             }
             Event::Web(WebEvent::Update { version, url }) => self.update = Some((version, url)),
@@ -579,22 +584,50 @@ impl App {
                 for i in [&results.tracks, &results.albums, &results.artists, &results.playlists].into_iter().flatten() {
                     self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
                 }
-                self.searching = false;
+                // A newer search may still be running.
+                self.searching = self.last_search != query;
                 self.web_error = None;
                 self.results = Some((query, results));
             }
-            Event::Web(WebEvent::Error(m)) => {
-                self.searching = false;
-                self.loading_playlists = false;
-                self.loading_liked = false;
-                self.loading_recent = false;
-                // A playlist that won't list its songs gets its own message on its page.
-                if let Some(o) = self.open.as_mut().filter(|o| o.loading) {
-                    o.loading = false;
-                    o.failed = Some(m);
-                    return;
+            Event::Web(WebEvent::Error { source, message, refused }) => {
+                let tab = match source {
+                    webapi::Source::Account => None,
+                    webapi::Source::Search => {
+                        self.searching = false;
+                        Some(Tab::Search)
+                    }
+                    webapi::Source::Playlists => {
+                        self.loading_playlists = false;
+                        Some(Tab::Playlists)
+                    }
+                    webapi::Source::Liked => {
+                        self.loading_liked = false;
+                        Some(Tab::Liked)
+                    }
+                    webapi::Source::Recent => {
+                        self.loading_recent = false;
+                        Some(Tab::Recent)
+                    }
+                    // A playlist shows its error on its own page.
+                    webapi::Source::Playlist(uri) => {
+                        if let Some(o) = self.open.as_mut().filter(|o| o.item.uri == uri) {
+                            o.loading = false;
+                            o.failed = Some((message, refused));
+                        }
+                        return;
+                    }
+                    // The heart changed when it was clicked; put it back.
+                    webapi::Source::Save { uri, saved } => {
+                        if let Some((_, shown)) = self.saved.as_mut().filter(|(u, _)| *u == uri) {
+                            *shown = !saved;
+                        }
+                        None
+                    }
+                };
+                // A view that isn't open drops its error and loads again when it's opened.
+                if tab.is_none_or(|t| t == self.tab) {
+                    self.web_error = Some(message);
                 }
-                self.web_error = Some(m);
             }
         }
     }
@@ -648,7 +681,37 @@ impl App {
         }
     }
 
+    /// Keeps Liked Songs in step with a heart click once it has been loaded, without losing the
+    /// pages already shown.
+    fn update_liked(&mut self, uri: &str, saved: bool) {
+        let Some(total) = self.liked_total else { return };
+        let at = self.liked.iter().position(|i| i.uri == uri);
+        match (saved, at) {
+            (false, Some(i)) => {
+                self.liked.remove(i);
+                self.liked_next = self.liked_next.saturating_sub(1);
+                self.liked_total = Some(total.saturating_sub(1));
+            }
+            (false, None) => self.liked_total = Some(total.saturating_sub(1)),
+            (true, None) => {
+                let Some(t) = self.player.track.as_ref().filter(|t| t.uri == uri) else { return };
+                let item = Item {
+                    uri: t.uri.clone(),
+                    name: t.title.clone(),
+                    detail: format!("{} · {}", t.artists, t.album),
+                    explicit: t.explicit,
+                    duration_ms: Some(t.duration_ms),
+                };
+                self.liked.insert(0, item);
+                self.liked_next += 1;
+                self.liked_total = Some(total + 1);
+            }
+            (true, Some(_)) => {}
+        }
+    }
+
     fn toggle_saved(&mut self) {
+        self.web_error = None;
         if let Some((uri, saved)) = &mut self.saved {
             *saved = !*saved;
             let _ = self.web.send(WebCmd::Save { uri: uri.clone(), saved: *saved });
@@ -715,6 +778,10 @@ impl App {
         }
         if let Some(e) = &self.soloist_error {
             out.push(Notice { alert: false, text: format!("Soloist couldn't do that: {e}"), link: None });
+        }
+        // The other tabs show this themselves.
+        if let Some(e) = self.web_error.as_ref().filter(|_| self.tab == Tab::Queue) {
+            out.push(Notice { alert: true, text: e.clone(), link: None });
         }
         out
     }
@@ -1333,9 +1400,10 @@ impl App {
                 });
             });
         let query = self.query.trim().to_owned();
-        if submit && !query.is_empty() && !self.searching {
+        if submit && !query.is_empty() {
             self.searching = true;
             self.web_error = None;
+            self.last_search = query.clone();
             let _ = self.web.send(WebCmd::Search(query));
         }
 
@@ -1432,12 +1500,21 @@ impl App {
         let (refresh, all) = self.list_header(ui, Some(can_play), &open.item.name, &summary, open.loading);
         let mut action = all.then(|| RowAction::Play(open.item.uri.clone()));
         let mut more = false;
-        if let Some(e) = &open.failed {
-            self.empty(
-                ui,
-                "Spotify won't list these songs",
-                "It shares the songs of playlists you own. You can still play this one with the play button.",
-            );
+        // Songs already listed stay when a refresh or "Load more" fails.
+        if let Some((e, _)) = open.failed.as_ref().filter(|_| !open.tracks.is_empty()) {
+            self.notice(ui, &Notice { alert: true, text: e.clone(), link: None });
+            ui.add_space(8.0);
+        }
+        if let Some((e, refused)) = open.failed.as_ref().filter(|_| open.tracks.is_empty()) {
+            let (title, body) = if *refused {
+                (
+                    "Spotify won't list these songs",
+                    "It shares the songs of playlists you own. You can still play this one with the play button.",
+                )
+            } else {
+                ("Couldn't load this playlist", "Use the refresh button to try again.")
+            };
+            self.empty(ui, title, body);
             ui.vertical_centered(|ui| {
                 ui.add_space(6.0);
                 ui.label(RichText::new(e).small().color(MUTED));
@@ -1939,6 +2016,74 @@ mod tests {
         let before = f.loaded.len();
         f.cover(&ctx, "Plain title");
         assert_eq!(f.loaded.len(), before);
+    }
+
+    type Sent = (tokio::sync::mpsc::UnboundedReceiver<Cmd>, tokio::sync::mpsc::UnboundedReceiver<WebCmd>);
+
+    /// A logged-in app with a track playing, and the commands it sends.
+    fn app(ctx: &egui::Context) -> (App, Sent) {
+        let (cmd, cmds) = tokio::sync::mpsc::unbounded_channel();
+        let (web, webs) = tokio::sync::mpsc::unbounded_channel();
+        let events = std::sync::mpsc::channel().1;
+        let mut app = App::new(events, cmd, web, &Config::default(), None, Fonts::new(ctx), false);
+        app.socket = true;
+        app.logged_in = Some(true);
+        app.account = Account::LoggedIn { name: "n".into(), id: "u".into() };
+        app.player.track = Some(track("spotify:track:1"));
+        app.player.actions = ["play", "seek", "skip_next"].map(String::from).to_vec();
+        (app, (cmds, webs))
+    }
+
+    fn track(uri: &str) -> Track {
+        Track { uri: uri.into(), title: "T".into(), artists: "A".into(), album: "Al".into(), duration_ms: 200_000.0, ..Default::default() }
+    }
+
+    fn item(uri: &str) -> Item {
+        Item { uri: uri.into(), name: "I".into(), detail: "D".into(), explicit: false, duration_ms: None }
+    }
+
+    fn error(source: webapi::Source) -> Event {
+        Event::Web(WebEvent::Error { source, message: "no".into(), refused: false })
+    }
+
+    #[test]
+    fn heart_goes_back_when_saving_fails() {
+        let ctx = egui::Context::default();
+        let (mut app, mut sent) = app(&ctx);
+        app.saved = Some(("spotify:track:1".into(), false));
+        app.toggle_saved();
+        assert!(app.saved.as_ref().unwrap().1);
+        assert!(matches!(sent.1.try_recv(), Ok(WebCmd::Save { saved: true, .. })));
+        app.apply(error(webapi::Source::Save { uri: "spotify:track:1".into(), saved: true }), &ctx);
+        assert!(!app.saved.as_ref().unwrap().1);
+        assert_eq!(app.notices().len(), 1); // the Queue tab says why
+    }
+
+    #[test]
+    fn liked_songs_follow_the_heart_without_reloading() {
+        let ctx = egui::Context::default();
+        let (mut app, mut sent) = app(&ctx);
+        app.liked = vec![item("spotify:track:2")];
+        (app.liked_next, app.liked_total) = (1, Some(5));
+        app.update_liked("spotify:track:1", true);
+        assert_eq!((app.liked[0].uri.as_str(), app.liked_next, app.liked_total), ("spotify:track:1", 2, Some(6)));
+        app.update_liked("spotify:track:1", false);
+        assert_eq!((app.liked.len(), app.liked_next, app.liked_total), (1, 1, Some(5)));
+        assert!(sent.1.try_recv().is_err());
+    }
+
+    #[test]
+    fn errors_reach_only_their_own_view() {
+        let ctx = egui::Context::default();
+        let (mut app, _sent) = app(&ctx);
+        let open = |tracks| OpenList { item: item("spotify:playlist:1"), tracks, next: 1, total: Some(2), loading: true, failed: None };
+        app.open = Some(open(vec![item("spotify:track:2")]));
+        app.loading_recent = true;
+        app.apply(error(webapi::Source::Recent), &ctx);
+        assert!(!app.loading_recent && app.web_error.is_none() && app.open.as_ref().unwrap().loading);
+        app.apply(error(webapi::Source::Playlist("spotify:playlist:1".into())), &ctx);
+        let o = app.open.as_ref().unwrap();
+        assert!(!o.loading && o.failed.is_some() && o.tracks.len() == 1); // listed songs stay
     }
 
     #[test]
