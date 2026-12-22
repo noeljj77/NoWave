@@ -4,8 +4,8 @@ use crate::soloist::{Cmd, Event, PlayerEvent, Proc};
 use crate::webapi::{self, Account, Item, SearchResults, WebCmd, WebEvent};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, TextureHandle, TextureOptions, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Layout, Margin, Rect, Response, RichText,
+    Sense, Stroke, TextureHandle, TextureOptions, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -15,8 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// How long a --hidden start waits for the tray icon before the window just stays.
 const TRAY_WAIT: Duration = Duration::from_secs(20);
-const DOWNLOADS_URL: &str =
-    "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
+const DOWNLOADS_URL: &str = "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const ART_SIZE: f32 = 56.0;
 const SHORTCUTS: &str = "Space  Play or pause\n\
 Ctrl+Right / Ctrl+Left  Next / previous\n\
@@ -204,9 +203,10 @@ impl Fonts {
 
     fn has_glyph(&mut self, file: &'static str, index: u32, c: char) -> bool {
         use skrifa::MetadataProvider;
-        let font = self.files.entry(file).or_insert_with(|| {
-            std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok().map(egui::FontData::from_owned)
-        });
+        let font = self
+            .files
+            .entry(file)
+            .or_insert_with(|| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok().map(egui::FontData::from_owned));
         font.as_ref()
             .and_then(|d| skrifa::FontRef::from_index((*d.font).as_ref(), index).ok())
             .is_some_and(|f| f.charmap().map(c).is_some())
@@ -594,7 +594,8 @@ impl App {
                 self.liked_total = Some(total);
             }
             Event::Web(WebEvent::Results { query, results }) => {
-                for i in [&results.tracks, &results.albums, &results.artists, &results.playlists].into_iter().flatten() {
+                for i in [&results.tracks, &results.albums, &results.artists, &results.playlists].into_iter().flatten()
+                {
                     self.fonts.cover(ctx, &format!("{} {}", i.name, i.detail));
                 }
                 // A newer search may still be running.
@@ -742,7 +743,8 @@ impl App {
                 let Some(item) = self.playlists.as_ref().and_then(|p| p.get(i)).cloned() else { return };
                 self.web_error = None;
                 let _ = self.web.send(WebCmd::LoadPlaylist { uri: item.uri.clone(), offset: 0 });
-                self.open = Some(OpenList { item, tracks: Vec::new(), next: 0, total: None, loading: true, failed: None });
+                self.open =
+                    Some(OpenList { item, tracks: Vec::new(), next: 0, total: None, loading: true, failed: None });
             }
         }
     }
@@ -762,7 +764,9 @@ impl App {
                     String::new()
                 };
                 match (self.socket, self.logged_in) {
-                    (true, Some(true)) => (Mark::Ready, "Ready", format!("Connected to {}.{external_note}", self.device_name)),
+                    (true, Some(true)) => {
+                        (Mark::Ready, "Ready", format!("Connected to {}.{external_note}", self.device_name))
+                    }
                     (true, Some(false)) => (Mark::Attention, "Not paired", format!("Not paired.{external_note}")),
                     _ => (Mark::Waiting, "Connecting", format!("Connecting to Soloist…{external_note}")),
                 }
@@ -781,7 +785,10 @@ impl App {
             Proc::Failed(msg) => out.push(Notice { alert: true, text: msg.clone(), link: None }),
             Proc::Running { .. } if self.socket && self.logged_in == Some(false) => out.push(Notice {
                 alert: false,
-                text: format!("Not paired. Open Spotify on your phone, tap the devices icon and select {}.", self.device_name),
+                text: format!(
+                    "Not paired. Open Spotify on your phone, tap the devices icon and select {}.",
+                    self.device_name
+                ),
                 link: None,
             }),
             _ => {}
@@ -858,7 +865,8 @@ impl App {
         let menu = ui.menu_button(label, |ui| {
             ui.set_min_width(220.0);
             if let Some((version, url)) = self.update.clone() {
-                if ui.button(RichText::new(format!("Get NoWave {version}")).font(semibold(14.0)).color(TEXT)).clicked() {
+                if ui.button(RichText::new(format!("Get NoWave {version}")).font(semibold(14.0)).color(TEXT)).clicked()
+                {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     ui.close();
                 }
@@ -979,7 +987,8 @@ impl App {
                 self.paint_icon(ui.painter(), rect.center(), Icon::Music, 20.0, MUTED);
             }
         }
-        let like = self.saved.as_ref().filter(|(uri, _)| track.as_ref().is_some_and(|t| t.uri == *uri)).map(|(_, s)| *s);
+        let like =
+            self.saved.as_ref().filter(|(uri, _)| track.as_ref().is_some_and(|t| t.uri == *uri)).map(|(_, s)| *s);
         let text_w = ui.available_width() - if like.is_some() { 40.0 } else { 0.0 };
         let mut here = false;
         ui.vertical(|ui| {
@@ -988,7 +997,9 @@ impl App {
                 ui.label(RichText::new("Nothing playing").font(semibold(14.0)).color(TEXT));
                 if self.ready() {
                     here = ui
-                        .add(egui::Button::new(RichText::new("Play here").font(semibold(12.0)).color(TEXT)).frame(false))
+                        .add(
+                            egui::Button::new(RichText::new("Play here").font(semibold(12.0)).color(TEXT)).frame(false),
+                        )
                         .on_hover_text(format!("Move what's playing on your other devices to {}", self.device_name))
                         .clicked();
                 } else {
@@ -1016,9 +1027,11 @@ impl App {
             self.control(Control::Activate);
         }
         if let Some(saved) = like {
-            let (icon, tip) = if saved { (Icon::HeartFill, "Remove from Liked Songs") } else { (Icon::Heart, "Save to Liked Songs") };
+            let (icon, tip) =
+                if saved { (Icon::HeartFill, "Remove from Liked Songs") } else { (Icon::Heart, "Save to Liked Songs") };
             let color = if saved { TEXT } else { MUTED };
-            let b = ui.add(egui::Button::new(self.icon(icon, 15.0).color(color)).frame(false).min_size(vec2(32.0, 32.0)));
+            let b =
+                ui.add(egui::Button::new(self.icon(icon, 15.0).color(color)).frame(false).min_size(vec2(32.0, 32.0)));
             focus_ring(ui, &b);
             if b.on_hover_text(tip).clicked() {
                 self.toggle_saved();
@@ -1037,7 +1050,16 @@ impl App {
             ui.spacing_mut().item_spacing.x = gap;
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
             let shuffle = p.options.shuffle;
-            if self.toggle_button(ui, Icon::Shuffle, shuffle, p.can("shuffle"), if shuffle { "Shuffle on" } else { "Shuffle off" }).clicked() {
+            if self
+                .toggle_button(
+                    ui,
+                    Icon::Shuffle,
+                    shuffle,
+                    p.can("shuffle"),
+                    if shuffle { "Shuffle on" } else { "Shuffle off" },
+                )
+                .clicked()
+            {
                 send = Some(Control::Shuffle(!shuffle));
             }
             if self.icon_button(ui, Icon::Previous, 16.0, p.can("skip_prev"), "Previous").clicked() {
@@ -1092,7 +1114,8 @@ impl App {
         if let Some(ms) = commit {
             self.control(Control::Seek(ms as u64));
             // Move locally right away; Soloist's position_sync will confirm.
-            self.player.position = Position { position_ms: ms, timestamp_ms: now_ms(), speed: self.player.position.speed };
+            self.player.position =
+                Position { position_ms: ms, timestamp_ms: now_ms(), speed: self.player.position.speed };
         }
 
         // Tick once per displayed second while playing; idle otherwise.
@@ -1113,7 +1136,8 @@ impl App {
             let s = logo.resolution_vec2();
             let size = vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT);
             let rect = Rect::from_min_size(pos2(edge - size.x, logo_y - size.y / 2.0), size);
-            ui.put(rect, egui::Image::from_texture(&logo).fit_to_exact_size(size)).on_hover_text("Content provided by Spotify");
+            ui.put(rect, egui::Image::from_texture(&logo).fit_to_exact_size(size))
+                .on_hover_text("Content provided by Spotify");
         }
 
         let mut value = self.player.volume_drag.unwrap_or(self.player.volume);
@@ -1121,20 +1145,18 @@ impl App {
         let enabled = self.ready();
         let row = Rect::from_min_max(pos2(zone.left(), volume_y - 8.0), pos2(zone.right(), volume_y + 8.0));
         ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
-            {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let bar_w = (ui.available_width() - 28.0).clamp(48.0, 110.0);
-                let (resp, v) = scrub(ui, value as f64, 100.0, bar_w, enabled, "Volume");
-                if let Some(v) = v {
-                    value = v as f32;
-                    self.player.volume_drag = Some(value);
-                }
-                if self.player.volume_drag.is_some() && !resp.is_pointer_button_down_on() {
-                    commit = self.player.volume_drag.take();
-                }
-                let icon = if value < 0.5 { Icon::Mute } else { Icon::Volume };
-                ui.label(self.icon(icon, 14.0).color(MUTED)).on_hover_text(format!("Volume {value:.0}%"));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let bar_w = (ui.available_width() - 28.0).clamp(48.0, 110.0);
+            let (resp, v) = scrub(ui, value as f64, 100.0, bar_w, enabled, "Volume");
+            if let Some(v) = v {
+                value = v as f32;
+                self.player.volume_drag = Some(value);
             }
+            if self.player.volume_drag.is_some() && !resp.is_pointer_button_down_on() {
+                commit = self.player.volume_drag.take();
+            }
+            let icon = if value < 0.5 { Icon::Mute } else { Icon::Volume };
+            ui.label(self.icon(icon, 14.0).color(MUTED)).on_hover_text(format!("Volume {value:.0}%"));
         });
         if let Some(v) = commit {
             self.player.volume = v;
@@ -1452,7 +1474,11 @@ impl App {
         let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if [&results.tracks, &results.albums, &results.artists, &results.playlists].iter().all(|v| v.is_empty()) {
-                self.empty(ui, &format!("No results for \u{201C}{q}\u{201D}"), "Check the spelling, or try fewer words.");
+                self.empty(
+                    ui,
+                    &format!("No results for \u{201C}{q}\u{201D}"),
+                    "Check the spelling, or try fewer words.",
+                );
             }
             for (title, items, numbered) in [
                 ("Songs", &results.tracks, true),
@@ -1679,7 +1705,14 @@ impl App {
 
     /// Title, count and a refresh button, with an optional play-all disc (`Some(enabled)`).
     /// Returns (refresh clicked, play-all clicked).
-    fn list_header(&self, ui: &mut egui::Ui, play_all: Option<bool>, title: &str, summary: &str, loading: bool) -> (bool, bool) {
+    fn list_header(
+        &self,
+        ui: &mut egui::Ui,
+        play_all: Option<bool>,
+        title: &str,
+        summary: &str,
+        loading: bool,
+    ) -> (bool, bool) {
         let mut refresh = false;
         let mut all = false;
         ui.horizontal(|ui| {
@@ -1691,7 +1724,11 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new(title).font(semibold(18.0)).color(TEXT));
-                ui.label(RichText::new(if loading && summary.is_empty() { "Loading…" } else { summary }).small().color(MUTED));
+                ui.label(
+                    RichText::new(if loading && summary.is_empty() { "Loading…" } else { summary })
+                        .small()
+                        .color(MUTED),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if loading {
@@ -1786,7 +1823,8 @@ impl App {
             let duration = p.track.as_ref().map_or(0.0, |t| t.duration_ms);
             let ms = (p.position.now_ms(duration) + seek).clamp(0.0, duration);
             self.control(Control::Seek(ms as u64));
-            self.player.position = Position { position_ms: ms, timestamp_ms: now_ms(), speed: self.player.position.speed };
+            self.player.position =
+                Position { position_ms: ms, timestamp_ms: now_ms(), speed: self.player.position.speed };
         }
     }
 
@@ -1840,7 +1878,8 @@ impl App {
             let s = logo.resolution_vec2();
             let size = vec2(LOGO_HEIGHT * s.x / s.y, LOGO_HEIGHT);
             let rect = Rect::from_min_size(pos2(top.right() - size.x, top.bottom() - size.y), size);
-            ui.put(rect, egui::Image::from_texture(&logo).fit_to_exact_size(size)).on_hover_text("Content provided by Spotify");
+            ui.put(rect, egui::Image::from_texture(&logo).fit_to_exact_size(size))
+                .on_hover_text("Content provided by Spotify");
         }
         let rest = Rect::from_min_max(pos2(full.left(), top.bottom() + 8.0), full.max);
         ui.scope_builder(UiBuilder::new().max_rect(rest).layout(Layout::top_down(Align::Center)), |ui| {
@@ -1854,7 +1893,14 @@ impl App {
 }
 
 fn item_row(item: &Item, number: Option<usize>) -> Row<'_> {
-    Row { number, title: &item.name, subtitle: &item.detail, explicit: item.explicit, duration_ms: item.duration_ms, opens: false }
+    Row {
+        number,
+        title: &item.name,
+        subtitle: &item.detail,
+        explicit: item.explicit,
+        duration_ms: item.duration_ms,
+        opens: false,
+    }
 }
 
 /// A pill tab: white with black text when selected, dark grey otherwise.
@@ -2107,7 +2153,14 @@ mod tests {
     }
 
     fn track(uri: &str) -> Track {
-        Track { uri: uri.into(), title: "T".into(), artists: "A".into(), album: "Al".into(), duration_ms: 200_000.0, ..Default::default() }
+        Track {
+            uri: uri.into(),
+            title: "T".into(),
+            artists: "A".into(),
+            album: "Al".into(),
+            duration_ms: 200_000.0,
+            ..Default::default()
+        }
     }
 
     fn item(uri: &str) -> Item {
@@ -2148,7 +2201,14 @@ mod tests {
     fn errors_reach_only_their_own_view() {
         let ctx = egui::Context::default();
         let (mut app, _sent) = app(&ctx);
-        let open = |tracks| OpenList { item: item("spotify:playlist:1"), tracks, next: 1, total: Some(2), loading: true, failed: None };
+        let open = |tracks| OpenList {
+            item: item("spotify:playlist:1"),
+            tracks,
+            next: 1,
+            total: Some(2),
+            loading: true,
+            failed: None,
+        };
         app.open = Some(open(vec![item("spotify:track:2")]));
         app.loading_recent = true;
         app.apply(error(webapi::Source::Recent), &ctx);
@@ -2162,7 +2222,13 @@ mod tests {
     fn press(ctx: &egui::Context, keys: &[(egui::Modifiers, egui::Key)], mut f: impl FnMut(&mut egui::Ui)) {
         let events = keys
             .iter()
-            .map(|&(modifiers, key)| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
+            .map(|&(modifiers, key)| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            })
             .collect();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),

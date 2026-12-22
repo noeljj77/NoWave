@@ -1,8 +1,6 @@
 //! Start with Windows: a value under HKCU\...\Run that launches NoWave hidden in the tray.
 
-use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
-};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
 
 /// Command-line flag that starts NoWave in the tray instead of showing the window.
 pub const HIDDEN_FLAG: &str = "--hidden";
@@ -32,15 +30,13 @@ pub fn set(on: bool) -> Result<(), String> {
     let status = if on {
         let command = wide(&command()?);
         let bytes = (command.len() * 2) as u32;
-        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, command.as_ptr().cast(), bytes) }
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, command.as_ptr().cast(), bytes)
+        }
     } else {
         let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
         // Already gone counts as done (ERROR_FILE_NOT_FOUND).
         if status == 2 { 0 } else { status }
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(format!("Couldn't change Start with Windows (error {status})."))
-    }
+    if status == 0 { Ok(()) } else { Err(format!("Couldn't change Start with Windows (error {status}).")) }
 }

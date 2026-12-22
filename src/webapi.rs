@@ -44,11 +44,17 @@ pub enum WebCmd {
     /// The last 50 tracks played.
     LoadRecent,
     /// One page of a playlist's tracks.
-    LoadPlaylist { uri: String, offset: u32 },
+    LoadPlaylist {
+        uri: String,
+        offset: u32,
+    },
     /// Whether a track is in Liked Songs.
     CheckSaved(String),
     /// Add a track to Liked Songs (true) or remove it (false).
-    Save { uri: String, saved: bool },
+    Save {
+        uri: String,
+        saved: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,26 +65,54 @@ pub enum Account {
     Connecting(Option<String>),
     LoggedOut,
     LoggingIn,
-    LoggedIn { name: String, id: String },
+    LoggedIn {
+        name: String,
+        id: String,
+    },
 }
 
 #[derive(Debug)]
 pub enum WebEvent {
     Account(Account),
-    Results { query: String, results: SearchResults },
+    Results {
+        query: String,
+        results: SearchResults,
+    },
     Playlists(Vec<Item>),
     /// One page of Liked Songs; `offset` 0 replaces the list, later pages append.
     /// `next` is the offset of the following page (unavailable tracks are skipped but still count).
-    Liked { offset: u32, next: u32, items: Vec<Item>, total: u32 },
+    Liked {
+        offset: u32,
+        next: u32,
+        items: Vec<Item>,
+        total: u32,
+    },
     Recent(Vec<Item>),
     /// One page of a playlist; `offset` 0 replaces the list.
-    PlaylistTracks { uri: String, offset: u32, next: u32, items: Vec<Item>, total: u32 },
+    PlaylistTracks {
+        uri: String,
+        offset: u32,
+        next: u32,
+        items: Vec<Item>,
+        total: u32,
+    },
     /// Whether a track is in Liked Songs, after a check or a change.
-    Saved { uri: String, saved: bool, changed: bool },
+    Saved {
+        uri: String,
+        saved: bool,
+        changed: bool,
+    },
     /// A newer NoWave release is out: version and release page.
-    Update { version: String, url: String },
+    Update {
+        version: String,
+        url: String,
+    },
     /// Something failed; `refused` when Spotify won't share the item, as opposed to a passing problem.
-    Error { source: Source, message: String, refused: bool },
+    Error {
+        source: Source,
+        message: String,
+        refused: bool,
+    },
 }
 
 /// What a request was for, so its error reaches the right view.
@@ -91,7 +125,10 @@ pub enum Source {
     Recent,
     Playlist(String),
     /// A heart click: the track and the state it asked for.
-    Save { uri: String, saved: bool },
+    Save {
+        uri: String,
+        saved: bool,
+    },
 }
 
 /// One playable search result.
@@ -158,11 +195,7 @@ pub fn spawn(client_id: Option<String>, notify: Notifier) -> mpsc::UnboundedSend
 
 /// An HTTP client that gives up on a dead connection.
 pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(TIMEOUT)
-        .build()
-        .expect("http client")
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(TIMEOUT).build().expect("http client")
 }
 
 /// A short, readable reason for a failed request, without the URL.
@@ -454,7 +487,11 @@ impl WebApi {
                         return Err(ApiError::Other(NEEDS_RELOGIN.into()));
                     }
                     let message = format!("Spotify returned {status}: {message}");
-                    return Err(if matches!(status, 403 | 404) { ApiError::Refused(message) } else { ApiError::Other(message) });
+                    return Err(if matches!(status, 403 | 404) {
+                        ApiError::Refused(message)
+                    } else {
+                        ApiError::Other(message)
+                    });
                 }
             }
         }
@@ -666,7 +703,11 @@ impl RawPlaylist {
 impl RawTrack {
     fn into_item(self) -> Item {
         Item {
-            detail: [names(&self.artists), self.album.name].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+            detail: [names(&self.artists), self.album.name]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
             uri: self.uri,
             name: self.name,
             explicit: self.explicit,
@@ -687,7 +728,8 @@ fn names(v: &[Named]) -> String {
 
 impl From<RawSearch> for SearchResults {
     fn from(r: RawSearch) -> Self {
-        let item = |uri: String, name: String, detail: String| Item { uri, name, detail, explicit: false, duration_ms: None };
+        let item =
+            |uri: String, name: String, detail: String| Item { uri, name, detail, explicit: false, duration_ms: None };
         SearchResults {
             tracks: r.tracks.items.into_iter().map(RawTrack::into_item).collect(),
             albums: r.albums.items.into_iter().map(|a| item(a.uri, a.name, names(&a.artists))).collect(),
@@ -745,7 +787,8 @@ mod tests {
             "album":{"name":"Al"},"duration_ms":1000}},{"track":{"uri":"spotify:track:2","name":"Old"}},
             {"item":null,"track":null}],"total":3}"#;
         let page: Page<PlaylistEntry> = serde_json::from_str(body).unwrap();
-        let items: Vec<_> = page.items.into_iter().filter_map(|e| e.item.or(e.track)).map(RawTrack::into_item).collect();
+        let items: Vec<_> =
+            page.items.into_iter().filter_map(|e| e.item.or(e.track)).map(RawTrack::into_item).collect();
         assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["New", "Old"]);
         let recent = r#"{"items":[{"track":{"uri":"spotify:track:9","name":"R"},"played_at":"x"}]}"#;
         let page: Page<Played> = serde_json::from_str(recent).unwrap();

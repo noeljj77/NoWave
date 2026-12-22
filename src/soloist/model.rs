@@ -7,15 +7,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Incoming {
-    AuthState { logged_in: bool },
+    AuthState {
+        logged_in: bool,
+    },
     PlaybackState(Snapshot),
-    TrackChanged { item: Option<Entity> },
-    PlaybackChanged { status: Status },
-    PositionSync { position: Position },
-    VolumeChanged { volume: f32 },
-    OptionsChanged { options: Options },
-    QueueChanged { #[serde(default)] upcoming: Vec<QueueEntry> },
-    Error { message: String },
+    TrackChanged {
+        item: Option<Entity>,
+    },
+    PlaybackChanged {
+        status: Status,
+    },
+    PositionSync {
+        position: Position,
+    },
+    VolumeChanged {
+        volume: f32,
+    },
+    OptionsChanged {
+        options: Options,
+    },
+    QueueChanged {
+        #[serde(default)]
+        upcoming: Vec<QueueEntry>,
+    },
+    Error {
+        message: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -202,7 +219,12 @@ impl Track {
         Some(Track {
             uri: e.uri.clone(),
             title: d.identity.name.clone(),
-            artists: d.creators.iter().map(|c| c.entity.decorations.identity.name.as_str()).collect::<Vec<_>>().join(", "),
+            artists: d
+                .creators
+                .iter()
+                .map(|c| c.entity.decorations.identity.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
             album: d.parent.as_ref().map(|p| p.entity.decorations.identity.name.clone()).unwrap_or_default(),
             duration_ms: d.playback.duration_ms,
             explicit: d.playback.content_ratings.iter().any(|r| r == "explicit"),

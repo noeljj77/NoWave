@@ -230,10 +230,7 @@ mod tests {
     #[test]
     fn parses_auth_state_and_ignores_others() {
         let msg = r#"{"type":"auth_state","logged_in":false,"is_active":false,"device_name":"Desk"}"#;
-        assert_eq!(
-            serde_json::from_str::<Incoming>(msg).unwrap(),
-            Incoming::AuthState { logged_in: false }
-        );
+        assert_eq!(serde_json::from_str::<Incoming>(msg).unwrap(), Incoming::AuthState { logged_in: false });
         let other = r#"{"type":"context_changed","context":{"uri":""}}"#;
         assert_eq!(serde_json::from_str::<Incoming>(other).unwrap(), Incoming::Other);
     }

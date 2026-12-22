@@ -96,10 +96,7 @@ pub fn load() -> (Config, Option<String>) {
                 tracing::info!(path = %path.display(), "loaded config");
                 (cfg, None)
             }
-            Err(e) => (
-                Config::default(),
-                Some(format!("{} is invalid, using defaults: {e}", path.display())),
-            ),
+            Err(e) => (Config::default(), Some(format!("{} is invalid, using defaults: {e}", path.display()))),
         };
     }
     (Config::default(), None)
@@ -111,10 +108,7 @@ mod tests {
 
     #[test]
     fn partial_config_keeps_defaults() {
-        let cfg: Config = toml::from_str(
-            "[spotify]\nclient_id = \"x\"\n[soloist]\ndevice_name = \"Desk\"\n",
-        )
-        .unwrap();
+        let cfg: Config = toml::from_str("[spotify]\nclient_id = \"x\"\n[soloist]\ndevice_name = \"Desk\"\n").unwrap();
         assert_eq!(cfg.soloist.device_name, "Desk");
         assert_eq!(cfg.soloist.path, SoloistConfig::default().path);
         assert_eq!(cfg.spotify.client_id().as_deref(), Some("x"));

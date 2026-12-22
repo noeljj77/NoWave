@@ -13,7 +13,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
-use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Set when the user picks Quit, so the next close request really exits.
@@ -31,8 +33,11 @@ pub const ID_PLAY: usize = 2;
 pub const ID_NEXT: usize = 3;
 pub const ID_PREV: usize = 4;
 const ID_QUIT: usize = 5;
-const HOTKEYS: [(i32, u16); 3] =
-    [(ID_PLAY as i32, VK_MEDIA_PLAY_PAUSE), (ID_NEXT as i32, VK_MEDIA_NEXT_TRACK), (ID_PREV as i32, VK_MEDIA_PREV_TRACK)];
+const HOTKEYS: [(i32, u16); 3] = [
+    (ID_PLAY as i32, VK_MEDIA_PLAY_PAUSE),
+    (ID_NEXT as i32, VK_MEDIA_NEXT_TRACK),
+    (ID_PREV as i32, VK_MEDIA_PREV_TRACK),
+];
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -133,10 +138,28 @@ unsafe fn run() {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("NoWaveTray");
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
         RegisterClassW(&wc);
         let title = wide("NoWave tray");
-        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, null());
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            null(),
+        );
         if hwnd.is_null() {
             tracing::warn!("tray window could not be created");
             return;
@@ -161,7 +184,15 @@ unsafe fn menu(hwnd: HWND) {
     unsafe {
         let m = CreatePopupMenu();
         let play = if PLAYING.load(Ordering::Relaxed) { "Pause" } else { "Play" };
-        for (id, text) in [(ID_SHOW, "Show NoWave"), (0, ""), (ID_PLAY, play), (ID_NEXT, "Next"), (ID_PREV, "Previous"), (0, ""), (ID_QUIT, "Quit")] {
+        for (id, text) in [
+            (ID_SHOW, "Show NoWave"),
+            (0, ""),
+            (ID_PLAY, play),
+            (ID_NEXT, "Next"),
+            (ID_PREV, "Previous"),
+            (0, ""),
+            (ID_QUIT, "Quit"),
+        ] {
             if id == 0 {
                 AppendMenuW(m, MF_SEPARATOR, 0, null());
             } else {

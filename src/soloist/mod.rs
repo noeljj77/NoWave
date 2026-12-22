@@ -32,7 +32,9 @@ pub enum Proc {
 pub enum Event {
     Proc(Proc),
     Socket(bool),
-    Auth { logged_in: bool },
+    Auth {
+        logged_in: bool,
+    },
     Player(PlayerEvent),
     /// An error Soloist reported for a command.
     SoloistError(String),
@@ -55,7 +57,10 @@ pub enum PlayerEvent {
     Volume(f32),
     Options(Options),
     Queue(Vec<QueueItem>),
-    Art { url: String, image: Arc<egui::ColorImage> },
+    Art {
+        url: String,
+        image: Arc<egui::ColorImage>,
+    },
 }
 
 /// Whether Soloist is playing, for the media keys and tray menu.
@@ -111,12 +116,7 @@ struct Running {
     last_line: Arc<Mutex<String>>,
 }
 
-async fn supervise(
-    cfg: SoloistConfig,
-    images: Arc<ImageCache>,
-    mut rx: mpsc::UnboundedReceiver<Cmd>,
-    n: Notifier,
-) {
+async fn supervise(cfg: SoloistConfig, images: Arc<ImageCache>, mut rx: mpsc::UnboundedReceiver<Cmd>, n: Notifier) {
     let mut running: Option<Running> = None;
     loop {
         tokio::select! {
@@ -221,7 +221,8 @@ fn launch(cfg: &SoloistConfig) -> Result<(Child, Arc<Mutex<String>>), String> {
     if !cfg.path.is_file() {
         return Err(format!("Soloist not found at {}. Set [soloist] path in config.toml.", cfg.path.display()));
     }
-    let key = process::user_env("SOLOIST_API_KEY").ok_or("SOLOIST_API_KEY is not set. Add it as a Windows user environment variable and restart NoWave.")?;
+    let key = process::user_env("SOLOIST_API_KEY")
+        .ok_or("SOLOIST_API_KEY is not set. Add it as a Windows user environment variable and restart NoWave.")?;
     for dir in [&cfg.data_dir, &cfg.cache_dir] {
         std::fs::create_dir_all(dir).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
     }
@@ -229,11 +230,16 @@ fn launch(cfg: &SoloistConfig) -> Result<(Child, Arc<Mutex<String>>), String> {
     let _ = std::fs::remove_file(cfg.data_dir.join("ws.port"));
 
     let mut child = Command::new(&cfg.path)
-        .arg("--device-name").arg(&cfg.device_name)
-        .arg("--api-key").arg(&key)
-        .arg("--ws").arg("127.0.0.1:0")
-        .arg("--data-dir").arg(&cfg.data_dir)
-        .arg("--cache-dir").arg(&cfg.cache_dir)
+        .arg("--device-name")
+        .arg(&cfg.device_name)
+        .arg("--api-key")
+        .arg(&key)
+        .arg("--ws")
+        .arg("127.0.0.1:0")
+        .arg("--data-dir")
+        .arg(&cfg.data_dir)
+        .arg("--cache-dir")
+        .arg(&cfg.cache_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -257,11 +263,7 @@ fn launch(cfg: &SoloistConfig) -> Result<(Child, Arc<Mutex<String>>), String> {
 }
 
 /// Logs Soloist's output (with the API key masked) and remembers the last line for error messages.
-async fn forward_output(
-    stream: impl AsyncRead + Unpin,
-    key: Arc<String>,
-    last_line: Arc<Mutex<String>>,
-) {
+async fn forward_output(stream: impl AsyncRead + Unpin, key: Arc<String>, last_line: Arc<Mutex<String>>) {
     let mut stream = BufReader::new(stream);
     let mut bytes = Vec::new();
     // Read bytes, not text: stopping at a line that isn't UTF-8 would close Soloist's output.
