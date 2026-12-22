@@ -196,7 +196,10 @@ impl ArtLoader {
         let (images, n) = (self.images.clone(), self.notify.clone());
         tokio::spawn(async move {
             let decoded = images.get(&url).await.and_then(|bytes| {
-                let rgba = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
+                let rgba = image::load_from_memory(&bytes)
+                    .inspect_err(|_| images.forget(&url))
+                    .map_err(|e| e.to_string())?
+                    .to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
             });
@@ -226,7 +229,7 @@ mod tests {
 
     #[test]
     fn parses_auth_state_and_ignores_others() {
-        let msg = r#"{"type":"auth_state","logged_in":false,"is_active":false,"device_name":"Noel Laptop"}"#;
+        let msg = r#"{"type":"auth_state","logged_in":false,"is_active":false,"device_name":"Desk"}"#;
         assert_eq!(
             serde_json::from_str::<Incoming>(msg).unwrap(),
             Incoming::AuthState { logged_in: false }

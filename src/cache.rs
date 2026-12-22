@@ -17,10 +17,7 @@ impl ImageCache {
 
     /// Image bytes for `url`, from disk when cached, otherwise downloaded and stored.
     pub async fn get(&self, url: &str) -> Result<Vec<u8>, String> {
-        let mut h = DefaultHasher::new();
-        url.hash(&mut h);
-        let path = self.dir.join(format!("{:016x}.img", h.finish()));
-
+        let path = self.path(url);
         if let Ok(bytes) = std::fs::read(&path) {
             // Bump mtime so eviction keeps recently shown art.
             let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
@@ -29,10 +26,26 @@ impl ImageCache {
 
         let resp = self.http.get(url).send().await.map_err(|e| e.to_string())?;
         let bytes = resp.error_for_status().map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-        if std::fs::create_dir_all(&self.dir).is_ok() && std::fs::write(&path, &bytes).is_ok() {
+        // Write beside it and rename, so a crash can't leave half an image under the real name.
+        let part = path.with_extension("part");
+        if std::fs::create_dir_all(&self.dir).is_ok()
+            && std::fs::write(&part, &bytes).is_ok()
+            && std::fs::rename(&part, &path).is_ok()
+        {
             prune(&self.dir, self.cap_bytes);
         }
         Ok(bytes.to_vec())
+    }
+
+    /// Drops a cached file that turned out not to be an image, so it's downloaded again.
+    pub fn forget(&self, url: &str) {
+        let _ = std::fs::remove_file(self.path(url));
+    }
+
+    fn path(&self, url: &str) -> PathBuf {
+        let mut h = DefaultHasher::new();
+        url.hash(&mut h);
+        self.dir.join(format!("{:016x}.img", h.finish()))
     }
 }
 

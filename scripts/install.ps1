@@ -2,7 +2,7 @@
 # Start menu and desktop shortcuts. Run it from a release zip, or from the repo after
 # 'cargo build --release'.
 #   .\install.ps1              install or update
-#   .\install.ps1 -Uninstall   remove the app and its shortcuts (settings and caches are kept)
+#   .\install.ps1 -Uninstall   remove the app, its shortcuts and its startup entry (settings and caches are kept)
 param(
     [switch]$Uninstall,
     [switch]$NoShortcuts,
@@ -19,6 +19,12 @@ if (Get-Process nowave -ErrorAction SilentlyContinue | Where-Object Path -eq $ex
 
 if ($Uninstall) {
     $links | Where-Object { Test-Path $_ } | Remove-Item
+    # Start with Windows, if it points at this copy.
+    $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $entry = (Get-ItemProperty $run -ErrorAction SilentlyContinue).NoWave
+    if ($entry -and $entry.StartsWith("`"$exe`"", [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-ItemProperty $run -Name NoWave
+    }
     Remove-Item (Join-Path $Destination 'nowave.exe'), (Join-Path $Destination 'config.example.toml') -ErrorAction SilentlyContinue
     Write-Host "Removed NoWave. Your config.toml is still in $Destination."
     return
