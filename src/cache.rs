@@ -12,7 +12,7 @@ pub struct ImageCache {
 
 impl ImageCache {
     pub fn new(dir: PathBuf, cap_bytes: u64) -> Self {
-        Self { dir, cap_bytes, http: reqwest::Client::new() }
+        Self { dir, cap_bytes, http: crate::webapi::http_client() }
     }
 
     /// Image bytes for `url`, from disk when cached, otherwise downloaded and stored.

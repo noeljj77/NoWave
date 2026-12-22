@@ -13,6 +13,8 @@ const SEARCH_LIMIT: u32 = 10;
 /// Longest Retry-After NoWave waits out on its own before reporting the limit.
 const MAX_AUTO_WAIT: Duration = Duration::from_secs(10);
 const MAX_RETRIES: u32 = 3;
+/// A request that takes longer than this fails instead of blocking everything behind it.
+const TIMEOUT: Duration = Duration::from_secs(20);
 /// Library endpoints return at most 50 items per page.
 const PAGE_SIZE: u32 = 50;
 /// Upper bound on playlists fetched (20 pages).
@@ -117,6 +119,26 @@ pub fn spawn(client_id: Option<String>, notify: Notifier) -> mpsc::UnboundedSend
     tx
 }
 
+/// An HTTP client that gives up on a dead connection.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(TIMEOUT)
+        .build()
+        .expect("http client")
+}
+
+/// A short, readable reason for a failed request, without the URL.
+fn network_error(e: reqwest::Error) -> ApiError {
+    ApiError::Other(if e.is_timeout() {
+        "Spotify took too long to answer. Try again.".into()
+    } else if e.is_connect() {
+        "Can't reach Spotify. Check your internet connection.".into()
+    } else {
+        format!("Network error: {}", e.without_url())
+    })
+}
+
 struct WebApi {
     http: reqwest::Client,
     auth: Auth,
@@ -136,7 +158,7 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
         while rx.recv().await.is_some() {}
         return;
     };
-    let http = reqwest::Client::new();
+    let http = http_client();
     let mut api = WebApi { auth: Auth::new(&client_id, http.clone()), http, tokens: None };
 
     match api.auth.restore().await {
@@ -313,10 +335,10 @@ impl WebApi {
                 .header(reqwest::header::CONTENT_LENGTH, 0)
                 .send()
                 .await
-                .map_err(|e| ApiError::Other(format!("Network error: {e}")))?;
+                .map_err(network_error)?;
             match resp.status().as_u16() {
                 200..=299 => {
-                    let bytes = resp.bytes().await.map_err(|e| ApiError::Other(format!("Network error: {e}")))?;
+                    let bytes = resp.bytes().await.map_err(network_error)?;
                     return Ok(bytes.to_vec());
                 }
                 401 if !refreshed => {
@@ -372,7 +394,7 @@ async fn latest_release() -> Option<(String, String)> {
         tag_name: String,
         html_url: String,
     }
-    let resp = reqwest::Client::new()
+    let resp = http_client()
         .get(RELEASES)
         .header(reqwest::header::USER_AGENT, "NoWave")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
