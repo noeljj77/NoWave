@@ -410,7 +410,7 @@ impl App {
             events,
             cmd,
             web,
-            account: Account::LoggedOut,
+            account: Account::Connecting(None),
             tab: Tab::Queue,
             query: String::new(),
             results: None,
@@ -821,6 +821,17 @@ impl App {
                 }
                 Account::LoggingIn => {
                     ui.label(RichText::new("Finishing login in your browser…").small().color(MUTED));
+                    if ui.button(RichText::new("Cancel login").color(TEXT)).clicked() {
+                        let _ = self.web.send(WebCmd::CancelLogin);
+                        ui.close();
+                    }
+                }
+                Account::Connecting(_) => {
+                    ui.label(RichText::new("Connecting to Spotify…").small().color(MUTED));
+                    if ui.button(RichText::new("Log out").color(TEXT)).clicked() {
+                        let _ = self.web.send(WebCmd::Logout);
+                        ui.close();
+                    }
                 }
                 Account::NotConfigured => {
                     ui.label(RichText::new("Add a Client ID to config.toml to log in.").small().color(MUTED));
@@ -1208,12 +1219,23 @@ impl App {
                 "Add your Spotify Client ID",
                 "Put it in config.toml under [spotify] client_id, then restart NoWave.",
             ),
+            Account::Connecting(error) => {
+                let body = match error {
+                    Some(e) => format!("{e} NoWave keeps trying."),
+                    None => "Restoring your login.".to_owned(),
+                };
+                self.empty(ui, "Connecting to Spotify", &body);
+            }
             Account::LoggingIn => {
                 self.empty(ui, "Finish logging in", "Approve NoWave in the browser window that just opened.");
+                let mut cancel = false;
                 ui.vertical_centered(|ui| {
-                    ui.add_space(12.0);
-                    ui.spinner();
+                    ui.add_space(16.0);
+                    cancel = pill(ui, "Cancel", false).clicked();
                 });
+                if cancel {
+                    let _ = self.web.send(WebCmd::CancelLogin);
+                }
             }
             Account::LoggedOut => {
                 self.empty(ui, "Log in to search and see your library", "Spotify's login page opens in your browser.");

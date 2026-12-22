@@ -15,6 +15,9 @@ const MAX_AUTO_WAIT: Duration = Duration::from_secs(10);
 const MAX_RETRIES: u32 = 3;
 /// A request that takes longer than this fails instead of blocking everything behind it.
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Waits between attempts to restore the saved login while Spotify can't be reached.
+const MIN_RECONNECT: Duration = Duration::from_secs(3);
+const MAX_RECONNECT: Duration = Duration::from_secs(60);
 /// Library endpoints return at most 50 items per page.
 const PAGE_SIZE: u32 = 50;
 /// Upper bound on playlists fetched (20 pages).
@@ -31,6 +34,8 @@ const NEEDS_RELOGIN: &str =
 #[derive(Debug)]
 pub enum WebCmd {
     Login,
+    /// Stop waiting for the browser login.
+    CancelLogin,
     Logout,
     Search(String),
     LoadPlaylists,
@@ -50,6 +55,8 @@ pub enum WebCmd {
 pub enum Account {
     /// No client_id in config.toml.
     NotConfigured,
+    /// Restoring the saved login; holds the reason once an attempt has failed (it keeps trying).
+    Connecting(Option<String>),
     LoggedOut,
     LoggingIn,
     LoggedIn { name: String, id: String },
@@ -96,6 +103,17 @@ enum ApiError {
     NeedLogin,
     RateLimited(u64),
     Other(String),
+}
+
+impl ApiError {
+    /// What the user is told.
+    fn message(self) -> String {
+        match self {
+            ApiError::NeedLogin => AuthError::NeedLogin.to_string(),
+            ApiError::RateLimited(secs) => format!("Spotify is rate limiting requests. Try again in {secs} s."),
+            ApiError::Other(m) => m,
+        }
+    }
 }
 
 impl From<AuthError> for ApiError {
@@ -173,34 +191,41 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
     let http = http_client();
     let mut api = WebApi { auth: Auth::new(&client_id, http.clone()), http, tokens: None };
 
-    match api.auth.restore().await {
-        Ok(Some(t)) => {
-            api.tokens = Some(t);
-            api.announce(&n).await;
-        }
-        Ok(None) => send(WebEvent::Account(Account::LoggedOut)),
-        Err(e) => {
-            send(WebEvent::Account(Account::LoggedOut));
-            send(WebEvent::Error(e.to_string()));
-        }
-    }
-
-    while let Some(cmd) = rx.recv().await {
+    // When to try the saved login again, and the wait after that. The network is often not up
+    // yet when Windows starts NoWave.
+    let mut delay = MIN_RECONNECT;
+    let mut retry = api.connect(&n).await;
+    loop {
+        let cmd = tokio::select! {
+            cmd = rx.recv() => match cmd {
+                Some(cmd) => cmd,
+                None => return,
+            },
+            _ = tokio::time::sleep(delay), if retry => {
+                delay = (delay * 2).min(MAX_RECONNECT);
+                retry = api.connect(&n).await;
+                continue;
+            }
+        };
         match cmd {
             WebCmd::Login => {
                 send(WebEvent::Account(Account::LoggingIn));
-                match api.auth.login().await {
-                    Ok(t) => {
+                match login_or_cancel(&api.auth, &mut rx).await {
+                    Some(Ok(t)) => {
                         api.tokens = Some(t);
-                        api.announce(&n).await;
+                        delay = MIN_RECONNECT;
+                        retry = api.connect(&n).await;
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         send(WebEvent::Account(Account::LoggedOut));
                         send(WebEvent::Error(e.to_string()));
                     }
+                    None => send(WebEvent::Account(Account::LoggedOut)),
                 }
             }
+            WebCmd::CancelLogin => {}
             WebCmd::Logout => {
+                retry = false;
                 crate::auth::logout();
                 api.tokens = None;
                 send(WebEvent::Account(Account::LoggedOut));
@@ -239,9 +264,40 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
     }
 }
 
+/// Runs the browser login; None when the user cancels it.
+async fn login_or_cancel(auth: &Auth, rx: &mut mpsc::UnboundedReceiver<WebCmd>) -> Option<Result<Tokens, AuthError>> {
+    let mut login = std::pin::pin!(auth.login());
+    loop {
+        tokio::select! {
+            result = &mut login => return Some(result),
+            cmd = rx.recv() => if matches!(cmd, None | Some(WebCmd::CancelLogin | WebCmd::Logout)) { return None },
+        }
+    }
+}
+
 impl WebApi {
-    /// Tells the UI who is logged in.
-    async fn announce(&mut self, n: &Notifier) {
+    /// Restores the saved login if needed and tells the UI who is logged in. Returns true when
+    /// it failed for a passing reason, such as no network, and should be tried again.
+    async fn connect(&mut self, n: &Notifier) -> bool {
+        let account = |a| n.send(Event::Web(WebEvent::Account(a)));
+        if self.tokens.is_none() {
+            match self.auth.restore().await {
+                Ok(Some(t)) => self.tokens = Some(t),
+                Ok(None) => {
+                    account(Account::LoggedOut);
+                    return false;
+                }
+                Err(AuthError::NeedLogin) => {
+                    self.report(ApiError::NeedLogin, n);
+                    return false;
+                }
+                Err(AuthError::Other(m)) => {
+                    tracing::warn!("{m}");
+                    account(Account::Connecting(Some(m)));
+                    return true;
+                }
+            }
+        }
         #[derive(Deserialize)]
         struct Me {
             display_name: Option<String>,
@@ -250,22 +306,28 @@ impl WebApi {
         match self.get::<Me>(&format!("{API}/me")).await {
             Ok(me) => {
                 let name = me.display_name.unwrap_or_else(|| "Spotify user".into());
-                n.send(Event::Web(WebEvent::Account(Account::LoggedIn { name, id: me.id })));
+                account(Account::LoggedIn { name, id: me.id });
+                false
             }
-            Err(e) => self.report(e, n),
+            Err(ApiError::NeedLogin) => {
+                self.report(ApiError::NeedLogin, n);
+                false
+            }
+            Err(e) => {
+                let m = e.message();
+                tracing::warn!("{m}");
+                account(Account::Connecting(Some(m)));
+                true
+            }
         }
     }
 
     fn report(&mut self, e: ApiError, n: &Notifier) {
-        let msg = match e {
-            ApiError::NeedLogin => {
-                self.tokens = None;
-                n.send(Event::Web(WebEvent::Account(Account::LoggedOut)));
-                AuthError::NeedLogin.to_string()
-            }
-            ApiError::RateLimited(secs) => format!("Spotify is rate limiting requests. Try again in {secs} s."),
-            ApiError::Other(m) => m,
-        };
+        if matches!(e, ApiError::NeedLogin) {
+            self.tokens = None;
+            n.send(Event::Web(WebEvent::Account(Account::LoggedOut)));
+        }
+        let msg = e.message();
         tracing::warn!("{msg}");
         n.send(Event::Web(WebEvent::Error(msg)));
     }

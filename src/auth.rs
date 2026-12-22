@@ -135,6 +135,9 @@ impl Auth {
                 logout();
                 Err(AuthError::NeedLogin)
             }
+            Err(RequestTokenError::Request(_)) => {
+                Err(AuthError::Other("Can't reach Spotify. Check your internet connection.".into()))
+            }
             Err(e) => Err(AuthError::Other(format!("Couldn't refresh the Spotify login: {e}"))),
         }
     }
