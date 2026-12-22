@@ -440,22 +440,37 @@ fn api_message(body: &str) -> String {
     serde_json::from_str::<E>(body).map(|e| e.error.message).unwrap_or_else(|_| "request failed".into())
 }
 
-// --- Search response (only the fields NoWave shows) ---
+// --- Responses (only the fields NoWave shows) ---
+
+/// Reads null as the default: local files in playlists, for example, have no artist or album URI.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawSearch {
+    #[serde(deserialize_with = "null_default")]
     tracks: Page<RawTrack>,
+    #[serde(deserialize_with = "null_default")]
     albums: Page<RawAlbum>,
+    #[serde(deserialize_with = "null_default")]
     artists: Page<Named>,
+    #[serde(deserialize_with = "null_default")]
     playlists: Page<Option<RawPlaylist>>,
 }
 
 #[derive(Deserialize)]
-#[serde(default)]
+#[serde(default, bound(deserialize = "T: Deserialize<'de>"))]
 struct Page<T> {
+    #[serde(deserialize_with = "null_default")]
     items: Vec<T>,
     next: Option<String>,
+    #[serde(deserialize_with = "null_default")]
     total: u32,
 }
 
@@ -496,37 +511,53 @@ struct Count {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Named {
+    #[serde(deserialize_with = "null_default")]
     uri: String,
+    #[serde(deserialize_with = "null_default")]
     name: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawTrack {
+    #[serde(deserialize_with = "null_default")]
     uri: String,
+    #[serde(deserialize_with = "null_default")]
     name: String,
+    #[serde(deserialize_with = "null_default")]
     artists: Vec<Named>,
+    #[serde(deserialize_with = "null_default")]
     album: Named,
+    #[serde(deserialize_with = "null_default")]
     explicit: bool,
+    #[serde(deserialize_with = "null_default")]
     duration_ms: f64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawAlbum {
+    #[serde(deserialize_with = "null_default")]
     uri: String,
+    #[serde(deserialize_with = "null_default")]
     name: String,
+    #[serde(deserialize_with = "null_default")]
     artists: Vec<Named>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawPlaylist {
+    #[serde(deserialize_with = "null_default")]
     uri: String,
+    #[serde(deserialize_with = "null_default")]
     name: String,
+    #[serde(deserialize_with = "null_default")]
     owner: Owner,
+    #[serde(deserialize_with = "null_default")]
     items: Count,
     /// Deprecated in favour of `items`; read as a fallback.
+    #[serde(deserialize_with = "null_default")]
     tracks: Count,
 }
 
@@ -543,7 +574,7 @@ impl RawPlaylist {
 impl RawTrack {
     fn into_item(self) -> Item {
         Item {
-            detail: format!("{} · {}", names(&self.artists), self.album.name),
+            detail: [names(&self.artists), self.album.name].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
             uri: self.uri,
             name: self.name,
             explicit: self.explicit,
@@ -559,7 +590,7 @@ struct Owner {
 }
 
 fn names(v: &[Named]) -> String {
-    v.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+    v.iter().map(|a| a.name.as_str()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 impl From<RawSearch> for SearchResults {
@@ -631,6 +662,17 @@ mod tests {
             with_uris("https://api.spotify.com/v1/me/library", "spotify:track:1").unwrap().as_str(),
             "https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A1"
         );
+    }
+
+    #[test]
+    fn local_files_and_nulls_do_not_break_a_page() {
+        let body = r#"{"items":[{"item":{"uri":"spotify:local:A:B:C:10","name":"Mine","artists":[{"name":"A","uri":null}],
+            "album":{"name":null,"uri":null},"explicit":null,"duration_ms":10000}},
+            {"item":{"uri":"spotify:track:2","name":"Next","artists":null,"album":null}}],"next":null,"total":2}"#;
+        let page: Page<PlaylistEntry> = serde_json::from_str(body).unwrap();
+        let items: Vec<_> = page.items.into_iter().filter_map(|e| e.item).map(RawTrack::into_item).collect();
+        assert_eq!((items[0].name.as_str(), items[0].detail.as_str()), ("Mine", "A"));
+        assert_eq!((items[1].name.as_str(), items[1].detail.as_str()), ("Next", ""));
     }
 
     #[test]
