@@ -21,6 +21,9 @@ const PAGE_SIZE: u32 = 50;
 const MAX_PLAYLISTS: usize = 1000;
 /// Playlist items come 100 per page.
 const PLAYLIST_PAGE: u32 = 100;
+/// How often the update check is tried when GitHub can't be reached.
+const UPDATE_TRIES: u32 = 5;
+const UPDATE_RETRY: Duration = Duration::from_secs(60);
 const RELEASES: &str = "https://api.github.com/repos/noeljj77/NoWave/releases/latest";
 const NEEDS_RELOGIN: &str =
     "NoWave needs new Spotify permissions for this. Open the menu at the top right, log out, then log in again.";
@@ -149,8 +152,17 @@ async fn run(client_id: Option<String>, mut rx: mpsc::UnboundedReceiver<WebCmd>,
     let send = |e| n.send(Event::Web(e));
     let update_notifier = n.clone();
     tokio::spawn(async move {
-        if let Some((version, url)) = latest_release().await {
-            update_notifier.send(Event::Web(WebEvent::Update { version, url }));
+        // At sign-in the network may not be up yet, so try a few times.
+        for _ in 0..UPDATE_TRIES {
+            match latest_release().await {
+                Some((version, url)) => {
+                    if newer(&version, env!("CARGO_PKG_VERSION")) {
+                        update_notifier.send(Event::Web(WebEvent::Update { version, url }));
+                    }
+                    break;
+                }
+                None => tokio::time::sleep(UPDATE_RETRY).await,
+            }
         }
     });
     let Some(client_id) = client_id else {
@@ -387,7 +399,7 @@ impl WebApi {
     }
 }
 
-/// The latest GitHub release, if it is newer than this build.
+/// The latest GitHub release's version and page, or None if GitHub can't be reached.
 async fn latest_release() -> Option<(String, String)> {
     #[derive(Deserialize)]
     struct Release {
@@ -403,7 +415,7 @@ async fn latest_release() -> Option<(String, String)> {
         .ok()?;
     let release: Release = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
     let version = release.tag_name.trim_start_matches('v').to_owned();
-    newer(&version, env!("CARGO_PKG_VERSION")).then_some((version, release.html_url))
+    Some((version, release.html_url))
 }
 
 /// True when dotted version `a` is above `b` (missing parts count as 0).
