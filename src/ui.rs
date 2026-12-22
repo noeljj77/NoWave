@@ -115,8 +115,9 @@ pub struct Fonts {
     defs: egui::FontDefinitions,
     /// The text font and the fallback files added so far, in lookup order.
     loaded: Vec<&'static str>,
-    /// Font bytes read for coverage checks, by file; None when the file is missing.
-    files: HashMap<&'static str, Option<Vec<u8>>>,
+    /// Fonts read for coverage checks, by file; None when the file is missing. The bytes are
+    /// shared with `defs`, and only fonts in use are kept.
+    files: HashMap<&'static str, Option<egui::FontData>>,
     /// Characters already looked up.
     seen: HashSet<char>,
     pub icons: bool,
@@ -180,8 +181,8 @@ impl Fonts {
             let Some(&(file, index)) = FALLBACKS.iter().find(|(f, i)| self.has_glyph(f, *i, c)) else {
                 continue;
             };
-            let Some(Some(bytes)) = self.files.get(file) else { continue };
-            let mut data = egui::FontData::from_owned(bytes.clone());
+            let Some(Some(data)) = self.files.get(file) else { continue };
+            let mut data = data.clone();
             data.index = index;
             self.defs.font_data.insert(file.into(), Arc::new(data));
             let icons = FontFamily::Name("icons".into());
@@ -194,6 +195,8 @@ impl Fonts {
             tracing::info!(file, "loaded fallback font");
             changed = true;
         }
+        let loaded = &self.loaded;
+        self.files.retain(|f, _| loaded.contains(f));
         if changed {
             ctx.set_fonts(self.defs.clone());
         }
@@ -201,10 +204,11 @@ impl Fonts {
 
     fn has_glyph(&mut self, file: &'static str, index: u32, c: char) -> bool {
         use skrifa::MetadataProvider;
-        let bytes = self.files.entry(file).or_insert_with(|| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok());
-        bytes
-            .as_deref()
-            .and_then(|b| skrifa::FontRef::from_index(b, index).ok())
+        let font = self.files.entry(file).or_insert_with(|| {
+            std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok().map(egui::FontData::from_owned)
+        });
+        font.as_ref()
+            .and_then(|d| skrifa::FontRef::from_index(d.font.as_ref(), index).ok())
             .is_some_and(|f| f.charmap().map(c).is_some())
     }
 }
