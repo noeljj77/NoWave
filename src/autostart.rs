@@ -1,8 +1,7 @@
 //! Start with Windows: a value under HKCU\...\Run that launches NoWave hidden in the tray.
 
-use std::ptr::null_mut;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
 };
 
 /// Command-line flag that starts NoWave in the tray instead of showing the window.
@@ -14,22 +13,24 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// True when the Run entry exists.
+/// The command that starts this executable in the tray.
+fn command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find NoWave's own path: {e}"))?;
+    Ok(format!("\"{}\" {HIDDEN_FLAG}", exe.display()))
+}
+
+/// True when the Run entry starts this executable. An entry for another copy, such as one that
+/// has since moved, counts as off, so turning it on repairs it.
 pub fn enabled() -> bool {
-    let (key, value) = (wide(RUN_KEY), wide(VALUE));
-    let mut size = 0u32;
-    let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut size)
-    };
-    status == 0
+    let entry = crate::soloist::process::user_registry(RUN_KEY, VALUE);
+    entry.is_some_and(|e| command().is_ok_and(|c| c.eq_ignore_ascii_case(&e)))
 }
 
 /// Adds the Run entry for this executable, or removes it.
 pub fn set(on: bool) -> Result<(), String> {
     let (key, value) = (wide(RUN_KEY), wide(VALUE));
     let status = if on {
-        let exe = std::env::current_exe().map_err(|e| format!("Couldn't find NoWave's own path: {e}"))?;
-        let command = wide(&format!("\"{}\" {HIDDEN_FLAG}", exe.display()));
+        let command = wide(&command()?);
         let bytes = (command.len() * 2) as u32;
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, command.as_ptr().cast(), bytes) }
     } else {

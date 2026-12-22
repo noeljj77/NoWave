@@ -22,14 +22,15 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Reads a user environment variable, falling back to HKCU\Environment so a value set
 /// after the launching shell started is still found.
 pub fn user_env(name: &str) -> Option<String> {
+    let set = |v: &String| !v.trim().is_empty();
+    std::env::var(name).ok().filter(set).or_else(|| user_registry("Environment", name).filter(set))
+}
+
+/// A string value under HKEY_CURRENT_USER.
+pub fn user_registry(key: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-    if let Ok(v) = std::env::var(name)
-        && !v.trim().is_empty()
-    {
-        return Some(v);
-    }
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (key, value) = (wide("Environment"), wide(name));
+    let (key, value) = (wide(key), wide(value));
     unsafe {
         let mut bytes = 0u32;
         let get = |buf: *mut std::ffi::c_void, bytes: &mut u32| {
@@ -44,8 +45,7 @@ pub fn user_env(name: &str) -> Option<String> {
             return None;
         }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let v = String::from_utf16_lossy(&buf[..len]);
-        (!v.trim().is_empty()).then_some(v)
+        Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 
