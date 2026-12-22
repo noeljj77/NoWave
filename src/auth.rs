@@ -123,8 +123,11 @@ impl Auth {
         match result {
             Ok(resp) => {
                 let tokens = to_tokens(&resp, Some(refresh))?;
-                if tokens.refresh != refresh {
-                    store_refresh(&tokens.refresh)?; // Spotify rotated it; the old one stops working
+                // Spotify rotated it; the old one stops working. If saving fails, this session still works.
+                if tokens.refresh != refresh
+                    && let Err(e) = store_refresh(&tokens.refresh)
+                {
+                    tracing::warn!("{e}");
                 }
                 Ok(tokens)
             }
@@ -209,8 +212,9 @@ fn parse_callback(request_line: &str, state: &str) -> Option<Result<String, Auth
         return None;
     }
     let param = |k: &str| url.query_pairs().find(|(name, _)| name == k).map(|(_, v)| v.into_owned());
+    // A page left over from an earlier attempt must not end this one.
     if param("state").as_deref() != Some(state) {
-        return Some(Err(AuthError::Other("Login response didn't match this request. Try again.".into())));
+        return None;
     }
     if let Some(err) = param("error") {
         return Some(Err(AuthError::Other(format!("Spotify login was cancelled ({err})."))));
@@ -244,7 +248,7 @@ mod tests {
     fn callback_parsing() {
         let ok = parse_callback("GET /callback?code=abc&state=s1 HTTP/1.1\r\n", "s1");
         assert!(matches!(ok, Some(Ok(c)) if c == "abc"));
-        assert!(matches!(parse_callback("GET /callback?code=abc&state=bad HTTP/1.1", "s1"), Some(Err(_))));
+        assert!(parse_callback("GET /callback?code=abc&state=bad HTTP/1.1", "s1").is_none());
         assert!(matches!(parse_callback("GET /callback?error=access_denied&state=s1 HTTP/1.1", "s1"), Some(Err(_))));
         assert!(parse_callback("GET /favicon.ico HTTP/1.1", "s1").is_none());
         assert!(parse_callback("POST /callback HTTP/1.1", "s1").is_none());
