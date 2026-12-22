@@ -1010,6 +1010,7 @@ impl App {
             let (icon, tip) = if saved { (Icon::HeartFill, "Remove from Liked Songs") } else { (Icon::Heart, "Save to Liked Songs") };
             let color = if saved { TEXT } else { MUTED };
             let b = ui.add(egui::Button::new(self.icon(icon, 15.0).color(color)).frame(false).min_size(vec2(32.0, 32.0)));
+            focus_ring(ui, &b);
             if b.on_hover_text(tip).clicked() {
                 self.toggle_saved();
             }
@@ -1133,9 +1134,12 @@ impl App {
     }
 
     fn icon_button(&self, ui: &mut egui::Ui, icon: Icon, size: f32, enabled: bool, tip: &str) -> Response {
-        ui.add_enabled(enabled, egui::Button::new(self.icon(icon, size)).frame(false).min_size(vec2(32.0, 32.0)))
+        let resp = ui
+            .add_enabled(enabled, egui::Button::new(self.icon(icon, size)).frame(false).min_size(vec2(32.0, 32.0)))
             .on_hover_text(tip)
-            .on_disabled_hover_text(tip)
+            .on_disabled_hover_text(tip);
+        focus_ring(ui, &resp);
+        resp
     }
 
     /// Shuffle and repeat: white with a dot underneath when on, grey when off.
@@ -1148,6 +1152,7 @@ impl App {
         if on && enabled {
             ui.painter().circle_filled(pos2(resp.rect.center().x, resp.rect.bottom() - 2.0), 2.0, TEXT);
         }
+        focus_ring(ui, &resp);
         resp
     }
 
@@ -1161,6 +1166,9 @@ impl App {
         // The play triangle's visual centre sits right of its box.
         let nudge = if matches!(icon, Icon::Play) { vec2(1.0, 0.0) } else { Vec2::ZERO };
         self.paint_icon(ui.painter(), rect.center() + nudge, icon, size * 0.42, BG);
+        if resp.has_focus() {
+            ui.painter().circle_stroke(rect.center(), size / 2.0 + 3.0, Stroke::new(1.5, TEXT));
+        }
         resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, tip));
         resp.on_hover_text(tip).on_disabled_hover_text(tip)
     }
@@ -1171,14 +1179,26 @@ impl App {
     fn row(&self, ui: &mut egui::Ui, r: Row, playable: bool) -> (bool, Response) {
         let height = if r.subtitle.is_empty() { 36.0 } else { 50.0 };
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, playable, format!("{} {}", r.title, r.subtitle)));
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        // Enter and Space play a focused row; one that opens gets them as a click.
+        let key = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        let mut play = playable && !r.opens && (key || resp.double_clicked());
+        if !ui.is_rect_visible(rect) {
+            return (play, resp); // scrolled out of view: nothing to draw
+        }
         let hovered = resp.hovered();
         let painter = ui.painter_at(rect);
         if hovered {
             painter.rect_filled(rect, 4, ROW_HOVER);
         }
+        if resp.has_focus() {
+            painter.rect_stroke(rect, 4, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+        }
 
         let lead = Rect::from_min_size(rect.min, vec2(40.0, height));
-        let mut play = playable && !r.opens && resp.double_clicked();
         if playable && hovered {
             self.paint_icon(&painter, lead.center(), Icon::Play, 12.0, TEXT);
             let on_lead = resp.interact_pointer_pos().is_some_and(|p| lead.contains(p));
@@ -1212,7 +1232,6 @@ impl App {
             let sub = one_line(&painter, r.subtitle, FontId::proportional(13.0), MUTED, (width - (sx - x)).max(20.0));
             painter.galley(pos2(sx, sy), sub, MUTED);
         }
-        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, playable, format!("{} {}", r.title, r.subtitle)));
         let resp = match (r.opens, playable) {
             (true, _) => resp.on_hover_text("Click to open. Click the play icon to play. Right-click for more."),
             (false, true) => resp.on_hover_text("Double-click, or click the play icon, to play. Right-click for more."),
@@ -1680,13 +1699,14 @@ impl App {
     /// App-wide keys, skipped while typing in a text field.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.text_edit_focused() {
             return;
         }
         // Space and arrows belong to a focused button or slider.
         let free = ctx.memory(|m| m.focused().is_none());
         let ctrl = Modifiers::COMMAND;
-        let on_page = self.tab == Tab::Playlists && self.open.is_some() && !self.mini;
+        // Esc closes an open menu before it leaves a page.
+        let on_page = self.tab == Tab::Playlists && self.open.is_some() && !self.mini && !egui::Popup::is_any_open(ctx);
         let mut tab = None;
         let (mut play, mut next, mut prev, mut seek, mut volume) = (false, false, false, 0.0, 0.0);
         let (mut search, mut mini, mut back) = (false, false, false);
@@ -1706,7 +1726,6 @@ impl App {
             if i.consume_key(ctrl, Key::ArrowDown) {
                 volume = -5.0;
             }
-            // Esc is Back only on a playlist page; elsewhere it stays with menus and popups.
             back = on_page && i.consume_key(Modifiers::NONE, Key::Escape);
             if free {
                 play = i.consume_key(Modifiers::NONE, Key::Space);
@@ -1724,7 +1743,7 @@ impl App {
         }
         if search {
             self.set_mini(ctx, false);
-            self.tab = Tab::Search;
+            self.select_tab(Tab::Search);
             self.focus_search = true;
         }
         if mini {
@@ -1835,17 +1854,28 @@ fn chip(ui: &mut egui::Ui, selected: bool, text: &str) -> Response {
     resp
 }
 
+/// An outline around a frameless button that has the keyboard focus.
+fn focus_ring(ui: &egui::Ui, resp: &Response) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect, 6, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+    }
+}
+
 /// Primary: white with black text. Secondary: outlined.
 fn pill(ui: &mut egui::Ui, text: &str, primary: bool) -> Response {
     let (fill, fg, stroke) =
         if primary { (TEXT, BG, Stroke::NONE) } else { (Color32::TRANSPARENT, TEXT, Stroke::new(1.0, OUTLINE)) };
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(text).font(semibold(13.5)).color(fg))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(18)
             .min_size(vec2(0.0, 36.0)),
-    )
+    );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(2.0), 20, Stroke::new(1.5, TEXT), egui::StrokeKind::Outside);
+    }
+    resp
 }
 
 fn status_mark(ui: &mut egui::Ui, mark: Mark, text: &str) -> Response {
@@ -1900,6 +1930,9 @@ fn scrub(ui: &mut egui::Ui, value: f64, max: f64, width: f32, enabled: bool, lab
             out = Some(((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0) as f64 * max);
         }
         if resp.has_focus() {
+            // Keep left and right for the slider; egui would move the focus with them.
+            let keys = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keys));
             let step = max / 20.0;
             ui.input(|i| {
                 if i.key_pressed(egui::Key::ArrowRight) {
@@ -2099,6 +2132,81 @@ mod tests {
         app.apply(error(webapi::Source::Playlist("spotify:playlist:1".into())), &ctx);
         let o = app.open.as_ref().unwrap();
         assert!(!o.loading && o.failed.is_some() && o.tracks.len() == 1); // listed songs stay
+    }
+
+    /// Runs one frame with these keys pressed.
+    fn press(ctx: &egui::Context, keys: &[(egui::Modifiers, egui::Key)], mut f: impl FnMut(&mut egui::Ui)) {
+        let events = keys
+            .iter()
+            .map(|&(modifiers, key)| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| f(ui)).textures_delta.clear();
+    }
+
+    #[test]
+    fn enter_plays_a_focused_row() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let (app, _sent) = app(&ctx);
+        let items = [item("spotify:track:1"), item("spotify:track:2")];
+        let mut action = None;
+        let mut rows = |keys: &[(Modifiers, Key)]| {
+            press(&ctx, keys, |ui| action = app.item_rows(ui, &items, true, true));
+            action.take()
+        };
+        assert!(rows(&[]).is_none());
+        rows(&[(Modifiers::NONE, Key::Tab)]);
+        rows(&[]);
+        assert!(matches!(rows(&[(Modifiers::NONE, Key::Enter)]), Some(RowAction::Play(u)) if u == "spotify:track:1"));
+    }
+
+    #[test]
+    fn shortcuts_work_while_a_button_has_focus() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let (mut app, mut sent) = app(&ctx);
+        let frame = |app: &mut App, keys: &[(Modifiers, Key)]| {
+            press(&ctx, keys, |ui| {
+                app.shortcuts(ui.ctx());
+                let _ = ui.button("a");
+            });
+        };
+        frame(&mut app, &[(Modifiers::NONE, Key::Space)]);
+        assert!(matches!(sent.0.try_recv(), Ok(Cmd::Control(Control::Play))));
+        frame(&mut app, &[(Modifiers::NONE, Key::Tab)]);
+        frame(&mut app, &[]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        frame(&mut app, &[(Modifiers::COMMAND, Key::ArrowRight)]);
+        assert!(matches!(sent.0.try_recv(), Ok(Cmd::Control(Control::Next))));
+        // Space belongs to the focused button.
+        frame(&mut app, &[(Modifiers::NONE, Key::Space)]);
+        assert!(sent.0.try_recv().is_err());
+    }
+
+    #[test]
+    fn arrow_keys_move_a_focused_slider_and_keep_the_focus() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut set = None;
+        let mut frame = |keys: &[(Modifiers, Key)]| {
+            press(&ctx, keys, |ui| {
+                ui.horizontal(|ui| {
+                    set = scrub(ui, 50.0, 100.0, 100.0, true, "Volume").1;
+                    let _ = ui.button("next");
+                });
+            });
+            set
+        };
+        frame(&[]);
+        frame(&[(Modifiers::NONE, Key::Tab)]);
+        frame(&[]);
+        assert_eq!(frame(&[(Modifiers::NONE, Key::ArrowRight)]), Some(55.0));
+        assert_eq!(frame(&[(Modifiers::NONE, Key::ArrowLeft)]), Some(45.0));
     }
 
     #[test]
