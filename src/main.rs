@@ -4,6 +4,7 @@ mod auth;
 mod autostart;
 mod cache;
 mod config;
+mod smtc;
 mod soloist;
 mod taskbar;
 mod tray;
@@ -55,6 +56,7 @@ fn main() -> eframe::Result {
         }),
     );
 
+    smtc::close();
     tray::shutdown();
     // Window closed: stop Soloist before the process exits.
     if let Some((cmd, handle)) = supervisor.into_inner() {

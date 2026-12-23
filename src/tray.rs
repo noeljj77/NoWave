@@ -1,6 +1,7 @@
 //! Notification-area icon, global media keys and close-to-tray, on a thread with its own
 //! hidden window and message loop so they keep working while NoWave's window is hidden.
 
+use crate::smtc;
 use crate::soloist::model::Control;
 use crate::soloist::{Cmd, PLAYING};
 use std::ptr::null;
@@ -111,8 +112,16 @@ fn control(c: Control) {
     }
 }
 
+pub fn play() {
+    control(Control::Play);
+}
+
+pub fn pause() {
+    control(Control::Pause);
+}
+
 fn play_pause() {
-    control(if PLAYING.load(Ordering::Relaxed) { Control::Pause } else { Control::Play });
+    if PLAYING.load(Ordering::Relaxed) { pause() } else { play() }
 }
 
 unsafe fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -167,6 +176,8 @@ unsafe fn run() {
         TRAY_HWND.store(hwnd, Ordering::Release);
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
         READY.store(add_icon(hwnd), Ordering::Release);
+        smtc::attach(hwnd);
+        SetTimer(hwnd, 1, smtc::TICK_MS, None);
         for (id, vk) in HOTKEYS {
             if RegisterHotKey(hwnd, id, MOD_NOREPEAT, vk as u32) == 0 {
                 tracing::warn!(vk, "media key is taken by another app");
@@ -234,6 +245,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe {
         match msg {
             WM_HOTKEY => command(wp),
+            WM_TIMER => smtc::tick(),
             WM_TRAY => match lp as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),

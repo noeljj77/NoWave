@@ -57,6 +57,8 @@
 - **Stays out of the way:** closing hides NoWave to the tray. The keyboard media keys work
   while it's hidden, and the taskbar thumbnail has previous, play/pause and next buttons while
   it's open or minimized. It can start with Windows, straight into the tray.
+- **Windows media controls:** the song, cover and position show in the Windows media pop-up, with
+  working play, pause, next and previous buttons.
 - **Update check:** a dot on the menu button when a newer release is out.
 - **Light on resources:** about 12 MB on disk. The UI repaints only when something changes, so it
   uses almost no CPU while idle.

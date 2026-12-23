@@ -83,6 +83,7 @@ pub struct Notifier {
 
 impl Notifier {
     pub fn send(&self, event: Event) {
+        crate::smtc::on_event(&event);
         let _ = self.tx.send(event);
         self.ctx.request_repaint();
     }

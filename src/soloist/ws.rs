@@ -200,6 +200,7 @@ impl ArtLoader {
                     .inspect_err(|_| images.forget(&url))
                     .map_err(|e| e.to_string())?
                     .to_rgba8();
+                crate::smtc::on_art(&url, &bytes);
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
             });
