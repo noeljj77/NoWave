@@ -163,6 +163,8 @@ NoWave and attaches `NoWave-<version>-windows-x64.zip` to the release.
   process uses NoWave's data folder with the WebSocket enabled. Otherwise it asks you to close it.
 - Album art is cached in `%LOCALAPPDATA%\NoWave\image-cache` (configurable), capped at 100 MB. The
   least recently shown covers are removed first.
+- Soloist caches the songs it plays in `%LOCALAPPDATA%\NoWave\soloist-cache` (configurable), capped
+  at 2 GB.
 - Titles in other scripts, such as Malayalam, Hindi, Korean and Japanese, and emoji and symbols
   use the first Windows font that has them. Each font loads only when a title first needs it.
 - **Start with Windows** adds a `NoWave` entry under

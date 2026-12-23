@@ -241,6 +241,8 @@ fn launch(cfg: &SoloistConfig) -> Result<(Child, Arc<Mutex<String>>), String> {
         .arg(&cfg.data_dir)
         .arg("--cache-dir")
         .arg(&cfg.cache_dir)
+        // In MB. Without it, Soloist keeps every song it plays.
+        .args(["--cache-size", "2048"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
